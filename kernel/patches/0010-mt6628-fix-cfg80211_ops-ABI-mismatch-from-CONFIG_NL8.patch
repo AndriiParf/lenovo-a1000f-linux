@@ -1,0 +1,95 @@
+From d296cd4846f19801eab1f1ee95460d0fa0f7e463 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:26:35 +0200
+Subject: [PATCH 10/14] mt6628: fix cfg80211_ops ABI mismatch from
+ CONFIG_NL80211_TESTMODE=0
+
+
+diff --git a/drivers/net/wireless/mediatek/mt6628/Makefile b/drivers/net/wireless/mediatek/mt6628/Makefile
+index 0d3292180..0d907f39a 100644
+--- a/drivers/net/wireless/mediatek/mt6628/Makefile
++++ b/drivers/net/wireless/mediatek/mt6628/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MT6628_WLAN) += wlan_mt6628.o
+ 
+-ccflags-y += -DLINUX -DMT6628 -D_HIF_SDIO=1 -DCONFIG_NL80211_TESTMODE=0
++ccflags-y += -DLINUX -DMT6628 -D_HIF_SDIO=1
+ ccflags-y += -DCFG_SUPPORT_WAPI=0 -DCFG_SUPPORT_XLOG=0 -DCFG_SUPPORT_AEE=0 -DDBG=0
+ ccflags-y += -I$(src)/os -I$(src)/os/linux/include -I$(src)/os/linux/hif/sdio/include
+ ccflags-y += -I$(src)/include -I$(src)/include/nic -I$(src)/include/mgmt
+diff --git a/drivers/net/wireless/mediatek/mt6628/include/wlan_p2p.h b/drivers/net/wireless/mediatek/mt6628/include/wlan_p2p.h
+index 4dc0a46a8..8e44fb9f3 100644
+--- a/drivers/net/wireless/mediatek/mt6628/include/wlan_p2p.h
++++ b/drivers/net/wireless/mediatek/mt6628/include/wlan_p2p.h
+@@ -183,7 +183,7 @@ typedef struct _P2P_PARAM_KEY_T
+     UINT_8              aucKeyMaterial[32];    /*!< Key content by above setting */
+ } P2P_PARAM_KEY_T, *P_P2P_PARAM_KEY_T;
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ typedef struct _NL80211_DRIVER_TEST_PRE_PARAMS {
+ 	UINT_16 idx_mode;
+diff --git a/drivers/net/wireless/mediatek/mt6628/os/linux/gl_cfg80211.c b/drivers/net/wireless/mediatek/mt6628/os/linux/gl_cfg80211.c
+index 44de6a176..2ec089f56 100644
+--- a/drivers/net/wireless/mediatek/mt6628/os/linux/gl_cfg80211.c
++++ b/drivers/net/wireless/mediatek/mt6628/os/linux/gl_cfg80211.c
+@@ -1110,6 +1110,10 @@ mtk_cfg80211_set_pmksa (
+     UINT_32        u4BufLen;
+     P_PARAM_PMKID_T  prPmkid;
+ 
++    if (!pmksa || !pmksa->bssid || !pmksa->pmkid) {
++        return -EINVAL;
++    }
++
+     prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+     ASSERT(prGlueInfo);
+ 
+@@ -1203,7 +1207,7 @@ mtk_cfg80211_flush_pmksa (
+     rStatus = kalIoctl(prGlueInfo,
+                  wlanoidSetPmkid,
+                  prPmkid,
+-                 sizeof(PARAM_PMKID_T),
++                 8,
+                  FALSE,
+                  FALSE,
+                  FALSE,
+@@ -1362,7 +1366,7 @@ mtk_cfg80211_mgmt_tx_cancel_wait (
+ }
+ 
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ #if CFG_SUPPORT_WAPI
+ int
+diff --git a/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_os.h b/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_os.h
+index 95bbe5b61..28c79ae5a 100644
+--- a/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_os.h
++++ b/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_os.h
+@@ -886,7 +886,7 @@ typedef struct _SUB_MODULE_HANDLER {
+ 
+ #endif
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ typedef struct _NL80211_DRIVER_TEST_MODE_PARAMS {
+ 	UINT_32  index;
+diff --git a/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_p2p_ioctl.h b/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_p2p_ioctl.h
+index 6e8bd2a3b..454a79346 100644
+--- a/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_p2p_ioctl.h
++++ b/drivers/net/wireless/mediatek/mt6628/os/linux/include/gl_p2p_ioctl.h
+@@ -738,7 +738,7 @@ mtk_p2p_cfg80211_mgmt_frame_register(
+     IN bool reg
+     );
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ int
+ mtk_p2p_cfg80211_testmode_cmd(
+     IN struct wiphy *wiphy,
+-- 
+2.98.0
+

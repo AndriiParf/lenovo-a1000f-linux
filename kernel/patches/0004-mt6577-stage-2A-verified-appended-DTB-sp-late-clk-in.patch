@@ -1,0 +1,294 @@
+From 636e34c9da47017b3caf61d2d467d3551eef75a5 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:17:38 +0200
+Subject: [PATCH 04/14] mt6577: stage 2A verified (appended DTB sp, late clk
+ init, MSDC v1, PL310 sync)
+
+
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+index 37976def3..c8d43499b 100644
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -281,6 +281,14 @@ not_angel:
+ #ifdef CONFIG_USE_OF
+ 		adr	r1, LC1
+ 		mov	r2, r8		@ default: bootloader-passed DTB in r8
++
++		/*
++		 * Make sure we have some stack before calling C code.
++		 * No GOT fixup has occurred yet, but none of the code we're
++		 * about to call uses any global variables.
++		 */
++		ldr	sp, [r1]	@ get stack location
++		add	sp, sp, r1	@ apply relocation
+ #ifdef CONFIG_ARM_APPENDED_DTB
+ 		/*
+ 		 * Look for an appended DTB.  If ATAG-to-DTB compat is enabled,
+@@ -288,7 +296,9 @@ not_angel:
+ 		 * node may be overwritten by ATAGs.  Otherwise validate against
+ 		 * the appended DTB so platforms with a non-128MiB-aligned
+ 		 * PHYS_OFFSET (e.g. 0x00a00000 on MT6577/MT8317) decompress to
+-		 * the right address.
++		 * the right address.  Bump sp past the appended DTB first so
++		 * the stack (which sits right after _edata) cannot overwrite
++		 * DTBs larger than ~4 KiB.
+ 		 */
+ 		ldr	r3, [r1, #4]	@ get &_edata
+ 		add	r3, r3, r1	@ relocate it
+@@ -298,18 +308,17 @@ not_angel:
+ #ifdef CONFIG_ARM_ATAG_DTB_COMPAT
+ 		beq	1f		@ if yes, skip validation
+ #else
+-		moveq	r2, r3		@ use appended DTB for mem start validation
++		bne	2f
++		mov	r2, r3		@ use appended DTB for mem start validation
++		ldr	r5, [r3, #4]	@ fdt_totalsize (big-endian)
++		be32tocpu r5, r6
++		add	r5, r5, #7
++		bic	r5, r5, #7
++		add	sp, sp, r5
++2:
+ #endif
+ #endif /* CONFIG_ARM_APPENDED_DTB */
+ 
+-		/*
+-		 * Make sure we have some stack before calling C code.
+-		 * No GOT fixup has occurred yet, but none of the code we're
+-		 * about to call uses any global variables.
+-		 */
+-		ldr	sp, [r1]	@ get stack location
+-		add	sp, sp, r1	@ apply relocation
+-
+ 		/* Validate calculated start against DTB */
+ 		mov	r1, r2
+ 		bl	fdt_check_mem_start
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index 5680dba49..a585e2c16 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -70,8 +70,7 @@ pl310: cache-controller@c000e000 {
+ 		compatible = "arm,pl310-cache";
+ 		reg = <0xc000e000 0x1000>;
+ 		interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+-		arm,data-latency = <3 0 2>;
+-		arm,io-coherent;
++		arm,data-latency = <3 1 2>;
+ 		cache-unified;
+ 		cache-level = <2>;
+ 	};
+diff --git a/drivers/clk/mediatek/clk-mt6577.c b/drivers/clk/mediatek/clk-mt6577.c
+index ae90abd88..8605ce2e3 100644
+--- a/drivers/clk/mediatek/clk-mt6577.c
++++ b/drivers/clk/mediatek/clk-mt6577.c
+@@ -2,10 +2,10 @@
+ /*
+  * Minimal clock controller driver for MediaTek MT6577 / MT8317.
+  *
+- * Registered at subsys_initcall (level 4) so that mt6577_init_machine()
++ * Registered at late_initcall (level 7) so that mt6577_init_machine()
+  * (arch_initcall level 3) has already disarmed LK's watchdog and
+- * mt6577_bootfb (level 3s) has registered simple-framebuffer before
+- * any clock registers are touched.
++ * simpledrm (device_initcall level 6) has brought up the live console
++ * before any clock registers are touched.
+  *
+  * APMIXEDSYS:
+  *  - ARMPLL, MAINPLL: read-only fixed-rate clocks (never touch CON0!)
+@@ -145,6 +145,7 @@ static int mt6577_apmixedsys_probe(struct platform_device *pdev)
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
++	dev_info(dev, "APMIXED probing (base=%p)\n", base);
+ 	dev_info(dev, "APMIXED initial UPLL_CON0=0x%04x WPLL_CON0=0x%04x\n",
+ 		 readw(base + APMIXED_UPLL_CON0),
+ 		 readw(base + APMIXED_WPLL_CON0));
+@@ -192,9 +193,12 @@ static int mt6577_apmixedsys_probe(struct platform_device *pdev)
+ 		clk_data->hws[d->id] = &pll->hw;
+ 	}
+ 
++	dev_info(dev, "APMIXED PLLs registered, adding provider\n");
+ 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+ 	if (ret)
+ 		dev_err(dev, "failed to register APMIXEDSYS provider: %d\n", ret);
++	else
++		dev_info(dev, "APMIXED ready\n");
+ 	return ret;
+ }
+ 
+@@ -294,9 +298,11 @@ static int mt6577_pericfg_probe(struct platform_device *pdev)
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
+-	dev_info(dev, "PERICFG initial PDN0=0x%08x PDN1=0x%08x\n",
++	dev_info(dev, "PERICFG probing (base=%p)\n", base);
++	dev_info(dev, "PERICFG initial PDN0=0x%08x PDN1=0x%08x MSDC_SEL=0x%08x\n",
+ 		 readl(base + PERI_GLOBALCON_PDN0),
+-		 readl(base + PERI_GLOBALCON_PDN1));
++		 readl(base + PERI_GLOBALCON_PDN1),
++		 readl(base + 0x0c));
+ 
+ 	clk_hw_register_fixed_rate(dev, "peri_26m", NULL, 0, 26000000UL);
+ 	clk_hw_register_fixed_rate(dev, "peri_i2c_src", NULL, 0, 16250000UL);
+@@ -338,9 +344,12 @@ static int mt6577_pericfg_probe(struct platform_device *pdev)
+ 		clk_data->hws[d->id] = &gate->hw;
+ 	}
+ 
++	dev_info(dev, "PERICFG gates registered, adding provider\n");
+ 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+ 	if (ret)
+ 		dev_err(dev, "failed to register PERICFG provider: %d\n", ret);
++	else
++		dev_info(dev, "PERICFG ready\n");
+ 	return ret;
+ }
+ 
+@@ -374,4 +383,4 @@ static int __init mt6577_clk_init(void)
+ {
+ 	return platform_driver_register(&mt6577_clk_driver);
+ }
+-subsys_initcall(mt6577_clk_init);
++late_initcall(mt6577_clk_init);
+diff --git a/drivers/i2c/busses/i2c-mt6577.c b/drivers/i2c/busses/i2c-mt6577.c
+index 9a1c54a1d..a561d7807 100644
+--- a/drivers/i2c/busses/i2c-mt6577.c
++++ b/drivers/i2c/busses/i2c-mt6577.c
+@@ -389,7 +389,11 @@ static int mt6577_i2c_probe(struct platform_device *pdev)
+ 	strscpy(i2c->adap.name, "mt6577-i2c", sizeof(i2c->adap.name));
+ 	i2c_set_adapdata(&i2c->adap, i2c);
+ 
+-	return devm_i2c_add_adapter(dev, &i2c->adap);
++	ret = devm_i2c_add_adapter(dev, &i2c->adap);
++	if (!ret)
++		dev_info(dev, "i2c adapter registered (bus %u Hz, clk %u Hz)\n",
++			 i2c->bus_freq, i2c->clk_rate);
++	return ret;
+ }
+ 
+ static const struct of_device_id mt6577_i2c_of_match[] = {
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index 1cce16366..ba9b05312 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -1485,6 +1485,13 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
+ 				data->error = -ETIMEDOUT;
+ 			else if (events & MSDC_INT_DATCRCERR)
+ 				data->error = -EILSEQ;
++			else if (events & (MSDC_INT_DMA_BDCSERR |
++					   MSDC_INT_DMA_GPDCSERR |
++					   MSDC_INT_DMA_PROTECT)) {
++				data->error = -EIO;
++				dev_err(host->dev,
++					"DMA error events=0x%08x\n", events);
++			}
+ 
+ 			dev_dbg(host->dev, "%s: cmd=%d; blocks=%d",
+ 				__func__, mrq->cmd->opcode, data->blocks);
+@@ -1775,10 +1782,16 @@ static void msdc_init_hw(struct msdc_host *host)
+ 		writel(0, host->base + tune_reg);
+ 	}
+ 	writel(0, host->base + MSDC_IOCON);
+-	sdr_set_field(host->base + MSDC_IOCON, MSDC_IOCON_DDLSEL, 0);
+-	writel(0x403c0046, host->base + MSDC_PATCH_BIT);
+-	sdr_set_field(host->base + MSDC_PATCH_BIT, MSDC_CKGEN_MSDC_DLY_SEL, 1);
+-	writel(0xffff4089, host->base + MSDC_PATCH_BIT1);
++	if (host->dev_comp->no_emmc50) {
++		/* MT6577 MSDC v1: BIT(0)=CKGEN_RX_SDCLKO_SEL, BIT(6)=CKGEN_CK, BIT(30)=DECRCTMO */
++		sdr_set_field(host->base + MSDC_IOCON, MSDC_IOCON_DDLSEL, 1);
++		writel(0x403c004f, host->base + MSDC_PATCH_BIT);
++	} else {
++		sdr_set_field(host->base + MSDC_IOCON, MSDC_IOCON_DDLSEL, 0);
++		writel(0x403c0046, host->base + MSDC_PATCH_BIT);
++		sdr_set_field(host->base + MSDC_PATCH_BIT, MSDC_CKGEN_MSDC_DLY_SEL, 1);
++		writel(0xffff4089, host->base + MSDC_PATCH_BIT1);
++	}
+ 	if (!host->dev_comp->no_emmc50)
+ 		sdr_set_bits(host->base + EMMC50_CFG0, EMMC50_CFG_CFCSTS_SEL);
+ 
+@@ -1843,7 +1856,7 @@ static void msdc_init_hw(struct msdc_host *host)
+ 					     MSDC_PAD_TUNE_RD2_SEL |
+ 					     MSDC_PAD_TUNE_CMD2_SEL);
+ 		}
+-	} else {
++	} else if (!host->dev_comp->no_emmc50) {
+ 		/* choose clock tune */
+ 		if (host->top_base)
+ 			sdr_set_bits(host->top_base + EMMC_TOP_CONTROL,
+@@ -1856,14 +1869,16 @@ static void msdc_init_hw(struct msdc_host *host)
+ 	if (mmc->caps2 & MMC_CAP2_NO_SDIO) {
+ 		sdr_clr_bits(host->base + SDC_CFG, SDC_CFG_SDIO);
+ 		sdr_clr_bits(host->base + MSDC_INTEN, MSDC_INTEN_SDIOIRQ);
+-		sdr_clr_bits(host->base + SDC_ADV_CFG0, SDC_DAT1_IRQ_TRIGGER);
++		if (!host->dev_comp->no_emmc50)
++			sdr_clr_bits(host->base + SDC_ADV_CFG0, SDC_DAT1_IRQ_TRIGGER);
+ 	} else {
+ 		/* Configure to enable SDIO mode, otherwise SDIO CMD5 fails */
+ 		sdr_set_bits(host->base + SDC_CFG, SDC_CFG_SDIO);
+ 
+ 		/* Config SDIO device detect interrupt function */
+ 		sdr_clr_bits(host->base + SDC_CFG, SDC_CFG_SDIOIDE);
+-		sdr_set_bits(host->base + SDC_ADV_CFG0, SDC_DAT1_IRQ_TRIGGER);
++		if (!host->dev_comp->no_emmc50)
++			sdr_set_bits(host->base + SDC_ADV_CFG0, SDC_DAT1_IRQ_TRIGGER);
+ 	}
+ 
+ 	/* Configure to default data timeout */
+diff --git a/drivers/phy/mediatek/phy-mt6577-usb.c b/drivers/phy/mediatek/phy-mt6577-usb.c
+index 6440706d2..d5c711846 100644
+--- a/drivers/phy/mediatek/phy-mt6577-usb.c
++++ b/drivers/phy/mediatek/phy-mt6577-usb.c
+@@ -88,6 +88,7 @@ static int mt6577_usb_phy_init(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
++	dev_info(u->dev, "usbphy init start\n");
+ 	udelay(50);
+ 	usbphy_clr8(base, 0x6b, 0x04);
+ 	usbphy_clr8(base, 0x6e, 0x01);
+@@ -120,6 +121,7 @@ static int mt6577_usb_phy_power_on(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
++	dev_info(u->dev, "usbphy power_on start\n");
+ 	udelay(50);
+ 	usbphy_clr8(base, 0x6b, 0x04);
+ 	usbphy_clr8(base, 0x6e, 0x01);
+@@ -142,6 +144,7 @@ static int mt6577_usb_phy_power_on(struct phy *phy)
+ 	udelay(800);
+ 
+ 	mt6577_usb_phy_hs_slew_rate_cal(u);
++	dev_info(u->dev, "usbphy power_on done\n");
+ 	return 0;
+ }
+ 
+@@ -210,6 +213,8 @@ static int mt6577_usb_phy_probe(struct platform_device *pdev)
+ 	phy_set_drvdata(phy, u);
+ 
+ 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	if (!IS_ERR(provider))
++		dev_info(dev, "usbphy registered\n");
+ 	return PTR_ERR_OR_ZERO(provider);
+ }
+ 
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+index 42dc1484c..84fef1e32 100644
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -273,6 +273,7 @@ static int mtk_musb_init(struct musb *musb)
+ 			return ret;
+ 	}
+ 
++	dev_info(dev, "mtk_musb_init: phy_init/power_on\n");
+ 	ret = phy_init(glue->phy);
+ 	if (ret)
+ 		goto err_phy_init;
+@@ -303,6 +304,7 @@ static int mtk_musb_init(struct musb *musb)
+ 	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
+ 		    USBCOM_INT_STATUS);
+ #endif
++	dev_info(dev, "mtk_musb_init: done\n");
+ 	return 0;
+ 
+ err_phy_power_on:
+-- 
+2.98.0
+

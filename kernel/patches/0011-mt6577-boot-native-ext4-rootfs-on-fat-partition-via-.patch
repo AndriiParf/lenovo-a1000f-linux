@@ -1,0 +1,23 @@
+From 9da0268a389909b5c9b8e8fb5cc67fbf370f24ad Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:26:35 +0200
+Subject: [PATCH 11/14] mt6577: boot native ext4 rootfs on fat partition via
+ blkdevparts
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 454f75ba1..297d802e0 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -13,7 +13,7 @@ / {
+ 	compatible = "lenovo,a1000f", "mediatek,mt8317", "mediatek,mt6577";
+ 
+ 	chosen {
+-		bootargs = "console=tty0 console=ttyS0,921600 loglevel=8 ignore_loglevel clk_ignore_unused fbcon=font:VGA8x16";
++		bootargs = "console=tty0 console=ttyS0,921600 loglevel=4 clk_ignore_unused fbcon=font:VGA8x16 blkdevparts=mmcblk0:10965216K@4281120K(rootfs) root=/dev/mmcblk0p1 rootfstype=ext4 rootwait rw";
+ 	};
+ 
+ 	memory@a00000 {
+-- 
+2.98.0
+

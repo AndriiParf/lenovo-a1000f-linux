@@ -1,0 +1,213 @@
+From faf999804d265c5f4377a7ca8425d0cc4b9ed49a Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:08:05 +0200
+Subject: [PATCH 14/14] mt6577: enable CA9/PL310 gating, DCM, unused clock
+ gating, disable mmc1
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index 9e7232201..0d9d3f46a 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -71,6 +71,8 @@ pl310: cache-controller@c000e000 {
+ 		reg = <0xc000e000 0x1000>;
+ 		interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+ 		arm,data-latency = <3 1 2>;
++		arm,dynamic-clock-gating;
++		arm,standby-mode;
+ 		cache-unified;
+ 		cache-level = <2>;
+ 	};
+@@ -111,6 +113,7 @@ uart_clk: oscillator_uart {
+ 	twd: timer@c000a600 {
+ 		compatible = "arm,cortex-a9-twd-timer";
+ 		reg = <0xc000a600 0x20>;
++		clocks = <&system_clk>;
+ 		interrupt-parent = <&gic>;
+ 		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) |
+ 					  IRQ_TYPE_LEVEL_HIGH)>;
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 297d802e0..f93bc468f 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -78,7 +78,7 @@ backlight: backlight {
+ 		pwms = <&pwm 4 4000000 0>;
+ 		brightness-levels = <0 64>;
+ 		num-interpolated-steps = <64>;
+-		default-brightness-level = <32>;
++		default-brightness-level = <24>;
+ 	};
+ };
+ 
+@@ -92,7 +92,7 @@ &uart0 {
+ };
+ 
+ &uart1 {
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &uart2 {
+@@ -100,7 +100,7 @@ &uart2 {
+ };
+ 
+ &uart3 {
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &usbphy {
+@@ -123,7 +123,7 @@ &mmc0 {
+ };
+ 
+ &mmc1 {
+-	status = "okay";
++	status = "disabled";
+ 	bus-width = <4>;
+ 	max-frequency = <50000000>;
+ 	cap-sd-highspeed;
+@@ -179,10 +179,15 @@ accelerometer@f {
+ 		compatible = "kionix,kxtf9";
+ 		reg = <0x0f>;
+ 	};
++
++	charger@36 {
++		compatible = "onnn,ncp1851";
++		reg = <0x36>;
++	};
+ };
+ 
+ &i2c1 {
+-	status = "okay";
++	status = "disabled";
+ };
+ 
+ &i2c2 {
+diff --git a/arch/arm/mach-mediatek/mt6577.c b/arch/arm/mach-mediatek/mt6577.c
+index 25c6358f7..11c4c1ff2 100644
+--- a/arch/arm/mach-mediatek/mt6577.c
++++ b/arch/arm/mach-mediatek/mt6577.c
+@@ -321,3 +321,23 @@ DT_MACHINE_START(MEDIATEK_MT6577_DT, "MediaTek MT6577/MT8317 SoC Family")
+ 	.l2c_aux_val	= 0x70400000,
+ 	.l2c_aux_mask	= 0x8fbfffff,
+ MACHINE_END
++
++static void mt6577_ca9_dyn_clk_gating_on(void *info)
++{
++	u32 val;
++
++	asm volatile("mrc p15, 0, %0, c15, c0, 0" : "=r"(val));
++	val |= BIT(0);
++	asm volatile("mcr p15, 0, %0, c15, c0, 0" : : "r"(val) : "memory");
++}
++
++static int __init mt6577_ca9_pm_init(void)
++{
++	if (!of_machine_is_compatible("mediatek,mt6577"))
++		return 0;
++
++	on_each_cpu(mt6577_ca9_dyn_clk_gating_on, NULL, 1);
++	pr_info("mt6577: enabled Cortex-A9 dynamic clock gating on all CPUs\n");
++	return 0;
++}
++late_initcall(mt6577_ca9_pm_init);
+diff --git a/drivers/clk/mediatek/clk-mt6577.c b/drivers/clk/mediatek/clk-mt6577.c
+index 629d2a85f..e50a12da2 100644
+--- a/drivers/clk/mediatek/clk-mt6577.c
++++ b/drivers/clk/mediatek/clk-mt6577.c
+@@ -391,3 +391,70 @@ static int __init mt6577_clk_init(void)
+ 	return platform_driver_register(&mt6577_clk_driver);
+ }
+ late_initcall(mt6577_clk_init);
++
++static int __init mt6577_pm_clock_dcm_init(void)
++{
++	void __iomem *infra, *emi, *peri, *mm1, *mm2;
++	void __iomem *larb0, *larb1, *larb2, *larb3;
++
++	if (!of_machine_is_compatible("mediatek,mt6577"))
++		return 0;
++
++	infra = ioremap(0xc0001000, 0x1000);
++	emi   = ioremap(0xc0004000, 0x1000);
++	peri  = ioremap(0xc1000000, 0x100);
++	mm1   = ioremap(0xc2080000, 0x100);
++	mm2   = ioremap(0xc20c0300, 0x100);
++	larb0 = ioremap(0xc2081000, 0x100);
++	larb1 = ioremap(0xc2082000, 0x100);
++	larb2 = ioremap(0xc2083000, 0x100);
++	larb3 = ioremap(0xc20c1000, 0x100);
++
++	if (!infra || !emi || !peri || !mm1 || !mm2 ||
++	    !larb0 || !larb1 || !larb2 || !larb3) {
++		pr_warn("mt6577-pm: ioremap failed, skipping DCM/CG init\n");
++		goto out;
++	}
++
++	/* Complete Hardware DCM (enable SMI LARB DCM bits before gating MM1/MM2) */
++	writel(0x0000017f, infra + 0x054); /* INFRA_DCMDBC */
++	writel(0x00000000, infra + 0x058); /* INFRA_DCMFSEL */
++	writel(readl(emi + 0x1dc) | (0x3U << 24), emi + 0x1dc);
++	writel(0x00000001, infra + 0xf00); /* INFRA_MISC */
++	writel(0x00000101, infra + 0x050); /* INFRA_DCMCTL */
++	writel(BIT(11), larb0 + 0x014);    /* SMI_LARB0_CON_SET */
++	writel(BIT(11), larb1 + 0x014);    /* SMI_LARB1_CON_SET */
++	writel(BIT(11), larb2 + 0x014);    /* SMI_LARB2_CON_SET */
++	writel(BIT(11), larb3 + 0x014);    /* SMI_LARB3_CON_SET */
++
++	/* Gate unused MM1 clocks (keep LCD, DPI, SMI_LARB0/1 ON) */
++	writel(0x0000007f, mm1 + 0x010);   /* MM1_CG_SET0 */
++	writel(0xffffffdf, mm1 + 0x014);   /* MM1_CG_SET1 */
++	writel(0x0000006f, mm1 + 0x018);   /* MM1_CG_SET2 */
++
++	/* Gate unused MM2 clocks (PowerVR G3D/MFG/GDC/G2D + idle audio) */
++	writel(0x000fc01d, mm2 + 0x004);   /* MM2_CG_SET */
++
++	/* Gate unused PERI clocks (keep PWM456, USB1, APDMA, APXGPT, MSDC0/2, UART0/2, I2C0/2, TRNG) */
++	writel(readl(peri + 0x010) | 0xaafd4ddfU, peri + 0x010);
++	writel(readl(peri + 0x014) | BIT(0), peri + 0x014);
++
++	pr_info("mt6577-pm: DCM/CG done INFRA_DCMCTL=0x%08x EMI_41DC=0x%08x PERI=0x%08x/%08x MM1=%08x/%08x/%08x MM2=%08x\n",
++		readl(infra + 0x050), readl(emi + 0x1dc),
++		readl(peri + 0x010), readl(peri + 0x014),
++		readl(mm1 + 0x000), readl(mm1 + 0x004), readl(mm1 + 0x008),
++		readl(mm2 + 0x000));
++
++out:
++	if (infra) iounmap(infra);
++	if (emi)   iounmap(emi);
++	if (peri)  iounmap(peri);
++	if (mm1)   iounmap(mm1);
++	if (mm2)   iounmap(mm2);
++	if (larb0) iounmap(larb0);
++	if (larb1) iounmap(larb1);
++	if (larb2) iounmap(larb2);
++	if (larb3) iounmap(larb3);
++	return 0;
++}
++late_initcall_sync(mt6577_pm_clock_dcm_init);
+diff --git a/sound/arm/mt6577-audio.c b/sound/arm/mt6577-audio.c
+index f65b6c0d7..a1c6ac7d9 100644
+--- a/sound/arm/mt6577-audio.c
++++ b/sound/arm/mt6577-audio.c
+@@ -73,6 +73,7 @@
+ 
+ /* MMSYS2 (base 0xC20C0300) */
+ #define MMSYS2_CG_CON		0x0000
++#define MMSYS2_CG_SET		0x0004
+ #define MMSYS2_CG_CLR		0x0008
+ #define MMSYS2_MM2AXI_CON0	0x0100
+ #define MMSYS2_SMI_LARB3_FULL	BIT(0)
+@@ -196,6 +197,9 @@ static void mt6577_audio_clk_off(struct mt6577_audio *priv)
+ 		(void)readl(priv->sc_clk);
+ 
+ 		afe_set(priv, AUDIO_TOP_CON0, 0x00010004, 0x00010004);
++		writel(MMSYS2_SMI_LARB3_FULL | MMSYS2_SMI_LARB3_HALF |
++		       MMSYS2_AUD_CORE_BIT | MMSYS2_AUD_F26M_BIT,
++		       priv->mmsys2 + MMSYS2_CG_SET);
+ 	}
+ }
+ 
+-- 
+2.98.0
+

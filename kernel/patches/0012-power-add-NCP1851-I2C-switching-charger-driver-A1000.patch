@@ -1,0 +1,450 @@
+From 34cdb1703aa7a60c00707877c33c8f5ce44025f7 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:08:05 +0200
+Subject: [PATCH 12/14] power: add NCP1851 I2C switching charger driver
+ (A1000-F)
+
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 8897a2699..73bdb3106 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1026,4 +1026,12 @@ config MT6329_POWER
+ 	  Say Y here to enable power key, battery/USB power supply monitoring,
+ 	  and VMC/VMCH LDO regulators for the MediaTek MT6329 PMIC.
+ 
++config CHARGER_NCP1851
++	tristate "ON Semiconductor NCP1851 I2C switching battery charger"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y here to enable charging control for the ON Semiconductor
++	  NCP1851 I2C switching battery charger used on Lenovo IdeaTab A1000-F.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 70324e8e6..2b11ff149 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -117,4 +117,5 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_MT6329_POWER)	+= mt6329-power.o
++obj-$(CONFIG_CHARGER_NCP1851)	+= ncp1851-charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+diff --git a/drivers/power/supply/ncp1851-charger.c b/drivers/power/supply/ncp1851-charger.c
+new file mode 100644
+index 000000000..46afb302e
+--- /dev/null
++++ b/drivers/power/supply/ncp1851-charger.c
+@@ -0,0 +1,407 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ON Semiconductor NCP1851 I2C switching battery charger driver (0x36).
++ *
++ * Used on Lenovo IdeaTab A1000-F (MT8317 / MT6577) alongside MT6329 PMIC.
++ */
++
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define NCP1851_CON0			0x00
++#define NCP1851_CON0_STATE_MASK		GENMASK(7, 4)
++#define NCP1851_CON0_STATE_SHIFT	4
++#define NCP1851_CON0_BATFET		BIT(3)
++
++#define NCP1851_CON1			0x01
++#define NCP1851_CON1_CHG_EN		BIT(6)
++#define NCP1851_CON1_OTG_EN		BIT(5)
++#define NCP1851_CON1_NTC_EN		BIT(4)
++#define NCP1851_CON1_TJ_WARN_OPT	BIT(3)
++#define NCP1851_CON1_JEITA_OPT		BIT(2)
++#define NCP1851_CON1_TCHG_RST		BIT(1)
++#define NCP1851_CON1_INT_MASK		BIT(0)
++
++#define NCP1851_CON2			0x02
++#define NCP1851_CON2_WDTO_DIS		BIT(7)
++#define NCP1851_CON2_CHGTO_DIS		BIT(6)
++#define NCP1851_CON2_PWR_PATH		BIT(5)
++#define NCP1851_CON2_TRANS_EN		BIT(4)
++#define NCP1851_CON2_IINSET_PIN_EN	BIT(2)
++#define NCP1851_CON2_IINLIM_EN		BIT(1)
++#define NCP1851_CON2_AICL_EN		BIT(0)
++
++#define NCP1851_CON14			0x0e
++#define NCP1851_CON14_CTRL_VBAT_MASK	GENMASK(5, 0)
++#define NCP1851_VBAT_4200MV_CODE	0x24
++
++#define NCP1851_CON15			0x0f
++#define NCP1851_CON15_IEOC_200MA	(0x4 << 4)
++#define NCP1851_CON15_ICHG_MASK		GENMASK(3, 0)
++
++#define NCP1851_CON16			0x10
++#define NCP1851_CON16_IWEAK_100MA	(0x1 << 5)
++#define NCP1851_CON16_VFET_3400MV	(0x3 << 2)
++#define NCP1851_CON16_IINLIM_MASK	GENMASK(1, 0)
++
++#define NCP1851_CON17			0x11
++#define NCP1851_CON17_DEFAULT		0x08 /* VCHRED=2, ICHRED=0 */
++
++#define NCP1851_CON18			0x12
++#define NCP1851_CON18_DEFAULT		0xac /* BATCOLD=5, BATHOT=3 */
++
++#define NCP1851_STATE_OFF		0
++#define NCP1851_STATE_WAIT		1
++#define NCP1851_STATE_SAFE		2
++#define NCP1851_STATE_PRE		3
++#define NCP1851_STATE_CC		4
++#define NCP1851_STATE_CV		5
++#define NCP1851_STATE_DPP		6
++#define NCP1851_STATE_DONE		7
++#define NCP1851_STATE_WEAK_WAIT		8
++#define NCP1851_STATE_WEAK_SAFE		9
++#define NCP1851_STATE_WEAK_CHG		10
++#define NCP1851_STATE_WDTO		11
++#define NCP1851_STATE_CHGTO		12
++#define NCP1851_STATE_FAULT		13
++
++#define NCP1851_KICK_INTERVAL		msecs_to_jiffies(15000)
++
++struct ncp1851_charger {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct mutex lock;
++	struct delayed_work kick_work;
++	int input_current_ua;
++	int charge_current_ua;
++};
++
++static const struct regmap_config ncp1851_regmap_cfg = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = NCP1851_CON18,
++};
++
++static unsigned int ncp1851_iinlim_to_code(int ua)
++{
++	if (ua >= 1500000)
++		return 3;
++	if (ua >= 900000)
++		return 2;
++	if (ua >= 500000)
++		return 1;
++	return 0;
++}
++
++static int ncp1851_iinlim_code_to_ua(unsigned int code)
++{
++	static const int table[4] = { 100000, 500000, 900000, 1500000 };
++
++	return table[code & 0x3];
++}
++
++static unsigned int ncp1851_ichg_to_code(int ua)
++{
++	int ma = clamp(ua / 1000, 400, 1500);
++
++	return (unsigned int)((ma - 400) / 100);
++}
++
++static int ncp1851_ichg_code_to_ua(unsigned int code)
++{
++	return (400 + (int)(code & 0x0f) * 100) * 1000;
++}
++
++static int ncp1851_program_locked(struct ncp1851_charger *chg)
++{
++	unsigned int iin_code = ncp1851_iinlim_to_code(chg->input_current_ua);
++	unsigned int ichg_code = ncp1851_ichg_to_code(chg->charge_current_ua);
++	int ret;
++
++	ret = regmap_write(chg->regmap, NCP1851_CON14, NCP1851_VBAT_4200MV_CODE);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(chg->regmap, NCP1851_CON15,
++			   NCP1851_CON15_IEOC_200MA | ichg_code);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(chg->regmap, NCP1851_CON16,
++			   NCP1851_CON16_IWEAK_100MA |
++			   NCP1851_CON16_VFET_3400MV |
++			   iin_code);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(chg->regmap, NCP1851_CON17, NCP1851_CON17_DEFAULT);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(chg->regmap, NCP1851_CON18, NCP1851_CON18_DEFAULT);
++	if (ret)
++		return ret;
++
++	/*
++	 * Keep hardware safety watchdog active (WDTO_DIS=0); kick_work
++	 * refreshes TCHG_RST and charge parameters every 15 seconds.
++	 */
++	ret = regmap_write(chg->regmap, NCP1851_CON2,
++			   NCP1851_CON2_PWR_PATH |
++			   NCP1851_CON2_IINLIM_EN |
++			   NCP1851_CON2_AICL_EN);
++	if (ret)
++		return ret;
++
++	/*
++	 * CRITICAL: Keep NTC_EN=0 on IdeaTab A1000-F; live hardware has
++	 * CON8[7] NTC_RMV=1 and enabling NTC_EN blocks charging forever.
++	 */
++	return regmap_write(chg->regmap, NCP1851_CON1,
++			    NCP1851_CON1_CHG_EN |
++			    NCP1851_CON1_TJ_WARN_OPT |
++			    NCP1851_CON1_JEITA_OPT |
++			    NCP1851_CON1_TCHG_RST |
++			    NCP1851_CON1_INT_MASK);
++}
++
++static void ncp1851_kick_work(struct work_struct *work)
++{
++	struct ncp1851_charger *chg =
++		container_of(work, struct ncp1851_charger, kick_work.work);
++	int ret;
++
++	mutex_lock(&chg->lock);
++	ret = ncp1851_program_locked(chg);
++	mutex_unlock(&chg->lock);
++
++	if (ret)
++		dev_dbg(chg->dev, "watchdog kick failed: %d\n", ret);
++
++	schedule_delayed_work(&chg->kick_work, NCP1851_KICK_INTERVAL);
++}
++
++static int ncp1851_read_state(struct ncp1851_charger *chg)
++{
++	unsigned int con0;
++	int ret;
++
++	ret = regmap_read(chg->regmap, NCP1851_CON0, &con0);
++	if (ret)
++		return ret;
++
++	return (con0 & NCP1851_CON0_STATE_MASK) >> NCP1851_CON0_STATE_SHIFT;
++}
++
++static enum power_supply_property ncp1851_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++};
++
++static int ncp1851_get_prop(struct power_supply *psy,
++			    enum power_supply_property psp,
++			    union power_supply_propval *val)
++{
++	struct ncp1851_charger *chg = power_supply_get_drvdata(psy);
++	int state;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		state = ncp1851_read_state(chg);
++		if (state < 0)
++			return state;
++		switch (state) {
++		case NCP1851_STATE_SAFE:
++		case NCP1851_STATE_PRE:
++		case NCP1851_STATE_CC:
++		case NCP1851_STATE_CV:
++		case NCP1851_STATE_DPP:
++		case NCP1851_STATE_WEAK_SAFE:
++		case NCP1851_STATE_WEAK_CHG:
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++			break;
++		case NCP1851_STATE_DONE:
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++			break;
++		case NCP1851_STATE_OFF:
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++			break;
++		default:
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			break;
++		}
++		return 0;
++	case POWER_SUPPLY_PROP_ONLINE:
++		state = ncp1851_read_state(chg);
++		if (state < 0)
++			return state;
++		val->intval = (state != NCP1851_STATE_OFF);
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		state = ncp1851_read_state(chg);
++		if (state < 0)
++			return state;
++		val->intval = (state == NCP1851_STATE_FAULT) ?
++			      POWER_SUPPLY_HEALTH_UNSPEC_FAILURE :
++			      POWER_SUPPLY_HEALTH_GOOD;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		val->intval = 4200000;
++		return 0;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		mutex_lock(&chg->lock);
++		val->intval = chg->charge_current_ua;
++		mutex_unlock(&chg->lock);
++		return 0;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		mutex_lock(&chg->lock);
++		val->intval = chg->input_current_ua;
++		mutex_unlock(&chg->lock);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int ncp1851_set_prop(struct power_supply *psy,
++			    enum power_supply_property psp,
++			    const union power_supply_propval *val)
++{
++	struct ncp1851_charger *chg = power_supply_get_drvdata(psy);
++	int ret;
++
++	mutex_lock(&chg->lock);
++	switch (psp) {
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		chg->input_current_ua =
++			ncp1851_iinlim_code_to_ua(ncp1851_iinlim_to_code(val->intval));
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		chg->charge_current_ua =
++			ncp1851_ichg_code_to_ua(ncp1851_ichg_to_code(val->intval));
++		break;
++	default:
++		mutex_unlock(&chg->lock);
++		return -EINVAL;
++	}
++
++	ret = ncp1851_program_locked(chg);
++	mutex_unlock(&chg->lock);
++
++	if (!ret)
++		power_supply_changed(chg->psy);
++	return ret;
++}
++
++static int ncp1851_prop_writeable(struct power_supply *psy,
++				  enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
++	       psp == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
++}
++
++static const struct power_supply_desc ncp1851_psy_desc = {
++	.name = "ncp1851-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = ncp1851_props,
++	.num_properties = ARRAY_SIZE(ncp1851_props),
++	.get_property = ncp1851_get_prop,
++	.set_property = ncp1851_set_prop,
++	.property_is_writeable = ncp1851_prop_writeable,
++};
++
++static int ncp1851_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct power_supply_config psy_cfg = {};
++	struct ncp1851_charger *chg;
++	unsigned int con0;
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++
++	chg->dev = dev;
++	chg->input_current_ua = 500000;
++	chg->charge_current_ua = 500000;
++	mutex_init(&chg->lock);
++	INIT_DELAYED_WORK(&chg->kick_work, ncp1851_kick_work);
++
++	chg->regmap = devm_regmap_init_i2c(client, &ncp1851_regmap_cfg);
++	if (IS_ERR(chg->regmap))
++		return PTR_ERR(chg->regmap);
++
++	ret = regmap_read(chg->regmap, NCP1851_CON0, &con0);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read NCP1851 CON0\n");
++
++	mutex_lock(&chg->lock);
++	ret = ncp1851_program_locked(chg);
++	mutex_unlock(&chg->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize NCP1851\n");
++
++	i2c_set_clientdata(client, chg);
++
++	psy_cfg.drv_data = chg;
++	psy_cfg.fwnode = dev_fwnode(dev);
++	chg->psy = devm_power_supply_register(dev, &ncp1851_psy_desc, &psy_cfg);
++	if (IS_ERR(chg->psy))
++		return dev_err_probe(dev, PTR_ERR(chg->psy),
++				     "failed to register ncp1851 power supply\n");
++
++	schedule_delayed_work(&chg->kick_work, NCP1851_KICK_INTERVAL);
++
++	regmap_read(chg->regmap, NCP1851_CON0, &con0);
++	dev_info(dev,
++		 "NCP1851 charger ready (CON0=0x%02x state=%u iin=%dmA ichg=%dmA)\n",
++		 con0,
++		 (con0 & NCP1851_CON0_STATE_MASK) >> NCP1851_CON0_STATE_SHIFT,
++		 chg->input_current_ua / 1000,
++		 chg->charge_current_ua / 1000);
++	return 0;
++}
++
++static void ncp1851_remove(struct i2c_client *client)
++{
++	struct ncp1851_charger *chg = i2c_get_clientdata(client);
++
++	cancel_delayed_work_sync(&chg->kick_work);
++}
++
++static const struct of_device_id ncp1851_of_match[] = {
++	{ .compatible = "onnn,ncp1851" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ncp1851_of_match);
++
++static const struct i2c_device_id ncp1851_id[] = {
++	{ "ncp1851" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ncp1851_id);
++
++static struct i2c_driver ncp1851_driver = {
++	.driver = {
++		.name = "ncp1851-charger",
++		.of_match_table = ncp1851_of_match,
++	},
++	.probe = ncp1851_probe,
++	.remove = ncp1851_remove,
++	.id_table = ncp1851_id,
++};
++module_i2c_driver(ncp1851_driver);
++
++MODULE_DESCRIPTION("ON Semiconductor NCP1851 I2C switching battery charger");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

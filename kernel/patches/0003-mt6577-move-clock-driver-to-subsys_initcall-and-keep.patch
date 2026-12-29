@@ -1,0 +1,346 @@
+From 443c5de13f34541e38820ac8a36caa08aae081af Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:34:47 +0200
+Subject: [PATCH 03/14] mt6577: move clock driver to subsys_initcall and keep
+ ARMPLL/MAINPLL read-only
+
+
+diff --git a/drivers/clk/mediatek/clk-mt6577.c b/drivers/clk/mediatek/clk-mt6577.c
+index 1367bde7c..ae90abd88 100644
+--- a/drivers/clk/mediatek/clk-mt6577.c
++++ b/drivers/clk/mediatek/clk-mt6577.c
+@@ -2,9 +2,15 @@
+ /*
+  * Minimal clock controller driver for MediaTek MT6577 / MT8317.
+  *
+- * APMIXEDSYS PLLs use CON0 bit 0:
+- *  - ARMPLL, MAINPLL, UPLL: active-low (0 = ON, 1 = OFF)
+- *  - WPLL: active-high (1 = ON, 0 = OFF)
++ * Registered at subsys_initcall (level 4) so that mt6577_init_machine()
++ * (arch_initcall level 3) has already disarmed LK's watchdog and
++ * mt6577_bootfb (level 3s) has registered simple-framebuffer before
++ * any clock registers are touched.
++ *
++ * APMIXEDSYS:
++ *  - ARMPLL, MAINPLL: read-only fixed-rate clocks (never touch CON0!)
++ *  - UPLL (+0x160): active-low (0 = ON, 1 = OFF)
++ *  - WPLL (+0x1c0): active-high (1 = ON, 0 = OFF), CLK_IS_CRITICAL
+  *
+  * PERICFG gates use direct read-modify-write on PERI_GLOBALCON_PDN0 (+0x10)
+  * and PERI_GLOBALCON_PDN1 (+0x14), active-low (0 = ON, 1 = OFF).
+@@ -13,14 +19,12 @@
+ #include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/module.h>
+ #include <linux/of.h>
+-#include <linux/of_address.h>
+-#include <linux/slab.h>
++#include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ #include <dt-bindings/clock/mt6577-clk.h>
+ 
+-#define APMIXED_ARMPLL_CON0	0x100
+-#define APMIXED_MAINPLL_CON0	0x120
+ #define APMIXED_UPLL_CON0	0x160
+ #define APMIXED_WPLL_CON0	0x1c0
+ 
+@@ -66,12 +70,23 @@ struct mt6577_gate_desc {
+ 
+ static DEFINE_SPINLOCK(mt6577_clk_lock);
+ 
++static int mt6577_pll_is_prepared(struct clk_hw *hw)
++{
++	struct mt6577_pll *pll = to_mt6577_pll(hw);
++	u16 val = readw(pll->reg);
++
++	return pll->active_high ? !!(val & BIT(0)) : !(val & BIT(0));
++}
++
+ static int mt6577_pll_prepare(struct clk_hw *hw)
+ {
+ 	struct mt6577_pll *pll = to_mt6577_pll(hw);
+ 	unsigned long flags;
+ 	u16 val;
+ 
++	if (mt6577_pll_is_prepared(hw))
++		return 0;
++
+ 	spin_lock_irqsave(&mt6577_clk_lock, flags);
+ 	val = readw(pll->reg);
+ 	if (pll->active_high)
+@@ -101,14 +116,6 @@ static void mt6577_pll_unprepare(struct clk_hw *hw)
+ 	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
+ }
+ 
+-static int mt6577_pll_is_prepared(struct clk_hw *hw)
+-{
+-	struct mt6577_pll *pll = to_mt6577_pll(hw);
+-	u16 val = readw(pll->reg);
+-
+-	return pll->active_high ? !!(val & BIT(0)) : !(val & BIT(0));
+-}
+-
+ static unsigned long mt6577_pll_recalc_rate(struct clk_hw *hw,
+ 					    unsigned long parent_rate)
+ {
+@@ -122,31 +129,41 @@ static const struct clk_ops mt6577_pll_ops = {
+ 	.recalc_rate	= mt6577_pll_recalc_rate,
+ };
+ 
+-static const struct mt6577_pll_desc mt6577_plls[] __initconst = {
+-	{ CLK_APMIXED_ARMPLL,  "armpll",  APMIXED_ARMPLL_CON0,  1200000000UL, 30, false, CLK_IS_CRITICAL },
+-	{ CLK_APMIXED_MAINPLL, "mainpll", APMIXED_MAINPLL_CON0, 1001000000UL, 30, false, CLK_IS_CRITICAL },
+-	{ CLK_APMIXED_UPLL,    "upll",    APMIXED_UPLL_CON0,      48000000UL, 20, false, 0 },
+-	{ CLK_APMIXED_WPLL,    "wpll",    APMIXED_WPLL_CON0,     197000000UL, 30, true,  CLK_IS_CRITICAL },
++static const struct mt6577_pll_desc mt6577_plls[] = {
++	{ CLK_APMIXED_UPLL, "upll", APMIXED_UPLL_CON0,  48000000UL, 20, false, 0 },
++	{ CLK_APMIXED_WPLL, "wpll", APMIXED_WPLL_CON0, 197000000UL, 30, true,  CLK_IS_CRITICAL },
+ };
+ 
+-static void __init mt6577_apmixedsys_init(struct device_node *node)
++static int mt6577_apmixedsys_probe(struct platform_device *pdev)
+ {
++	struct device *dev = &pdev->dev;
+ 	struct clk_hw_onecell_data *clk_data;
+ 	void __iomem *base;
+ 	int i, ret;
+ 
+-	base = of_iomap(node, 0);
+-	if (!base) {
+-		pr_err("%pOF: failed to map APMIXEDSYS\n", node);
+-		return;
+-	}
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	dev_info(dev, "APMIXED initial UPLL_CON0=0x%04x WPLL_CON0=0x%04x\n",
++		 readw(base + APMIXED_UPLL_CON0),
++		 readw(base + APMIXED_WPLL_CON0));
+ 
+-	clk_data = kzalloc(struct_size(clk_data, hws, CLK_APMIXED_NR_CLK),
+-			   GFP_KERNEL);
++	clk_data = devm_kzalloc(dev, struct_size(clk_data, hws, CLK_APMIXED_NR_CLK),
++				GFP_KERNEL);
+ 	if (!clk_data)
+-		return;
++		return -ENOMEM;
+ 	clk_data->num = CLK_APMIXED_NR_CLK;
+ 
++	for (i = 0; i < CLK_APMIXED_NR_CLK; i++)
++		clk_data->hws[i] = ERR_PTR(-ENOENT);
++
++	/* Keep ARMPLL and MAINPLL strictly read-only fixed-rate clocks */
++	clk_data->hws[CLK_APMIXED_ARMPLL] =
++		clk_hw_register_fixed_rate(dev, "armpll", NULL, 0, 1200000000UL);
++	clk_data->hws[CLK_APMIXED_MAINPLL] =
++		clk_hw_register_fixed_rate(dev, "mainpll", NULL, 0, 1001000000UL);
++
+ 	for (i = 0; i < ARRAY_SIZE(mt6577_plls); i++) {
+ 		const struct mt6577_pll_desc *d = &mt6577_plls[i];
+ 		struct clk_init_data init = {
+@@ -156,35 +173,37 @@ static void __init mt6577_apmixedsys_init(struct device_node *node)
+ 		};
+ 		struct mt6577_pll *pll;
+ 
+-		pll = kzalloc(sizeof(*pll), GFP_KERNEL);
+-		if (!pll) {
+-			clk_data->hws[d->id] = ERR_PTR(-ENOMEM);
+-			continue;
+-		}
++		pll = devm_kzalloc(dev, sizeof(*pll), GFP_KERNEL);
++		if (!pll)
++			return -ENOMEM;
++
+ 		pll->reg = base + d->reg_ofs;
+ 		pll->rate = d->rate;
+ 		pll->lock_us = d->lock_us;
+ 		pll->active_high = d->active_high;
+ 		pll->hw.init = &init;
+ 
+-		ret = clk_hw_register(NULL, &pll->hw);
++		ret = clk_hw_register(dev, &pll->hw);
+ 		if (ret) {
+-			pr_err("mt6577-clk: failed to register PLL %s: %d\n",
+-			       d->name, ret);
+-			kfree(pll);
+-			clk_data->hws[d->id] = ERR_PTR(ret);
+-			continue;
++			dev_err(dev, "failed to register PLL %s: %d\n",
++				d->name, ret);
++			return ret;
+ 		}
+ 		clk_data->hws[d->id] = &pll->hw;
+ 	}
+ 
+-	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+ 	if (ret)
+-		pr_err("%pOF: failed to register APMIXEDSYS provider: %d\n",
+-		       node, ret);
++		dev_err(dev, "failed to register APMIXEDSYS provider: %d\n", ret);
++	return ret;
++}
++
++static int mt6577_gate_is_enabled(struct clk_hw *hw)
++{
++	struct mt6577_gate *gate = to_mt6577_gate(hw);
++
++	return !(readl(gate->reg) & BIT(gate->bit));
+ }
+-CLK_OF_DECLARE(mt6577_apmixedsys, "mediatek,mt6577-apmixedsys",
+-	       mt6577_apmixedsys_init);
+ 
+ static int mt6577_gate_enable(struct clk_hw *hw)
+ {
+@@ -192,6 +211,9 @@ static int mt6577_gate_enable(struct clk_hw *hw)
+ 	unsigned long flags;
+ 	u32 val;
+ 
++	if (mt6577_gate_is_enabled(hw))
++		return 0;
++
+ 	spin_lock_irqsave(&mt6577_clk_lock, flags);
+ 	val = readl(gate->reg);
+ 	val &= ~BIT(gate->bit);
+@@ -214,13 +236,6 @@ static void mt6577_gate_disable(struct clk_hw *hw)
+ 	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
+ }
+ 
+-static int mt6577_gate_is_enabled(struct clk_hw *hw)
+-{
+-	struct mt6577_gate *gate = to_mt6577_gate(hw);
+-
+-	return !(readl(gate->reg) & BIT(gate->bit));
+-}
+-
+ static const struct clk_ops mt6577_gate_ops = {
+ 	.enable		= mt6577_gate_enable,
+ 	.disable	= mt6577_gate_disable,
+@@ -232,7 +247,7 @@ static const struct clk_ops mt6577_gate_ops = {
+ #define GATE_PDN1(_id, _name, _parent, _bit, _flags) \
+ 	{ _id, _name, _parent, PERI_GLOBALCON_PDN1, _bit, _flags }
+ 
+-static const struct mt6577_gate_desc mt6577_peri_gates[] __initconst = {
++static const struct mt6577_gate_desc mt6577_peri_gates[] = {
+ 	GATE_PDN0(CLK_PERI_NFI,      "peri_nfi",      "peri_26m",        0,  0),
+ 	GATE_PDN0(CLK_PERI_THERM,    "peri_therm",    "peri_26m",        1,  0),
+ 	GATE_PDN0(CLK_PERI_PWM1,     "peri_pwm1",     "peri_26m",        2,  0),
+@@ -268,25 +283,28 @@ static const struct mt6577_gate_desc mt6577_peri_gates[] __initconst = {
+ 	GATE_PDN1(CLK_PERI_TRNG,     "peri_trng",     "peri_26m",        1,  0),
+ };
+ 
+-static void __init mt6577_pericfg_init(struct device_node *node)
++static int mt6577_pericfg_probe(struct platform_device *pdev)
+ {
++	struct device *dev = &pdev->dev;
+ 	struct clk_hw_onecell_data *clk_data;
+ 	void __iomem *base;
+ 	int i, ret;
+ 
+-	base = of_iomap(node, 0);
+-	if (!base) {
+-		pr_err("%pOF: failed to map PERICFG\n", node);
+-		return;
+-	}
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++
++	dev_info(dev, "PERICFG initial PDN0=0x%08x PDN1=0x%08x\n",
++		 readl(base + PERI_GLOBALCON_PDN0),
++		 readl(base + PERI_GLOBALCON_PDN1));
+ 
+-	clk_hw_register_fixed_rate(NULL, "peri_26m", NULL, 0, 26000000UL);
+-	clk_hw_register_fixed_rate(NULL, "peri_i2c_src", NULL, 0, 16250000UL);
++	clk_hw_register_fixed_rate(dev, "peri_26m", NULL, 0, 26000000UL);
++	clk_hw_register_fixed_rate(dev, "peri_i2c_src", NULL, 0, 16250000UL);
+ 
+-	clk_data = kzalloc(struct_size(clk_data, hws, CLK_PERI_NR_CLK),
+-			   GFP_KERNEL);
++	clk_data = devm_kzalloc(dev, struct_size(clk_data, hws, CLK_PERI_NR_CLK),
++				GFP_KERNEL);
+ 	if (!clk_data)
+-		return;
++		return -ENOMEM;
+ 	clk_data->num = CLK_PERI_NR_CLK;
+ 
+ 	for (i = 0; i < CLK_PERI_NR_CLK; i++)
+@@ -303,30 +321,57 @@ static void __init mt6577_pericfg_init(struct device_node *node)
+ 		};
+ 		struct mt6577_gate *gate;
+ 
+-		gate = kzalloc(sizeof(*gate), GFP_KERNEL);
+-		if (!gate) {
+-			clk_data->hws[d->id] = ERR_PTR(-ENOMEM);
+-			continue;
+-		}
++		gate = devm_kzalloc(dev, sizeof(*gate), GFP_KERNEL);
++		if (!gate)
++			return -ENOMEM;
++
+ 		gate->reg = base + d->reg_ofs;
+ 		gate->bit = d->bit;
+ 		gate->hw.init = &init;
+ 
+-		ret = clk_hw_register(NULL, &gate->hw);
++		ret = clk_hw_register(dev, &gate->hw);
+ 		if (ret) {
+-			pr_err("mt6577-clk: failed to register gate %s: %d\n",
+-			       d->name, ret);
+-			kfree(gate);
+-			clk_data->hws[d->id] = ERR_PTR(ret);
+-			continue;
++			dev_err(dev, "failed to register gate %s: %d\n",
++				d->name, ret);
++			return ret;
+ 		}
+ 		clk_data->hws[d->id] = &gate->hw;
+ 	}
+ 
+-	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+ 	if (ret)
+-		pr_err("%pOF: failed to register PERICFG provider: %d\n",
+-		       node, ret);
++		dev_err(dev, "failed to register PERICFG provider: %d\n", ret);
++	return ret;
++}
++
++typedef int (*mt6577_clk_probe_fn)(struct platform_device *pdev);
++
++static int mt6577_clk_probe(struct platform_device *pdev)
++{
++	mt6577_clk_probe_fn fn = of_device_get_match_data(&pdev->dev);
++
++	if (!fn)
++		return -ENODEV;
++	return fn(pdev);
++}
++
++static const struct of_device_id mt6577_clk_of_match[] = {
++	{ .compatible = "mediatek,mt6577-apmixedsys", .data = mt6577_apmixedsys_probe },
++	{ .compatible = "mediatek,mt6577-pericfg",    .data = mt6577_pericfg_probe },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_clk_of_match);
++
++static struct platform_driver mt6577_clk_driver = {
++	.probe	= mt6577_clk_probe,
++	.driver	= {
++		.name		= "mt6577-clk",
++		.of_match_table	= mt6577_clk_of_match,
++	},
++};
++
++static int __init mt6577_clk_init(void)
++{
++	return platform_driver_register(&mt6577_clk_driver);
+ }
+-CLK_OF_DECLARE(mt6577_pericfg, "mediatek,mt6577-pericfg",
+-	       mt6577_pericfg_init);
++subsys_initcall(mt6577_clk_init);
+-- 
+2.98.0
+

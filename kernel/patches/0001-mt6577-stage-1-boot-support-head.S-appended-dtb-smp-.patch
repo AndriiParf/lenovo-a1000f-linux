@@ -1,0 +1,773 @@
+From 512d201d37357942d53498ba5663d82da03ab69a Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:37:19 +0200
+Subject: [PATCH 01/14] mt6577: stage-1 boot support (head.S appended dtb, smp,
+ wdt, bootfb)
+
+
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+index 9f406e9c0..37976def3 100644
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -280,19 +280,26 @@ not_angel:
+ 		and	r0, r0, #0xf8000000
+ #ifdef CONFIG_USE_OF
+ 		adr	r1, LC1
++		mov	r2, r8		@ default: bootloader-passed DTB in r8
+ #ifdef CONFIG_ARM_APPENDED_DTB
+ 		/*
+-		 * Look for an appended DTB.  If found, we cannot use it to
+-		 * validate the calculated start of physical memory, as its
+-		 * memory nodes may need to be augmented by ATAGS stored at
+-		 * an offset from the same start of physical memory.
++		 * Look for an appended DTB.  If ATAG-to-DTB compat is enabled,
++		 * skip memory start validation because the appended DTB memory
++		 * node may be overwritten by ATAGs.  Otherwise validate against
++		 * the appended DTB so platforms with a non-128MiB-aligned
++		 * PHYS_OFFSET (e.g. 0x00a00000 on MT6577/MT8317) decompress to
++		 * the right address.
+ 		 */
+-		ldr	r2, [r1, #4]	@ get &_edata
+-		add	r2, r2, r1	@ relocate it
+-		ldr	r2, [r2]	@ get DTB signature
+-		ldr	r3, =OF_DT_MAGIC
+-		cmp	r2, r3		@ do we have a DTB there?
++		ldr	r3, [r1, #4]	@ get &_edata
++		add	r3, r3, r1	@ relocate it
++		ldr	r5, [r3]	@ get DTB signature
++		ldr	r6, =OF_DT_MAGIC
++		cmp	r5, r6		@ do we have a DTB there?
++#ifdef CONFIG_ARM_ATAG_DTB_COMPAT
+ 		beq	1f		@ if yes, skip validation
++#else
++		moveq	r2, r3		@ use appended DTB for mem start validation
++#endif
+ #endif /* CONFIG_ARM_APPENDED_DTB */
+ 
+ 		/*
+@@ -303,8 +310,8 @@ not_angel:
+ 		ldr	sp, [r1]	@ get stack location
+ 		add	sp, sp, r1	@ apply relocation
+ 
+-		/* Validate calculated start against passed DTB */
+-		mov	r1, r8
++		/* Validate calculated start against DTB */
++		mov	r1, r2
+ 		bl	fdt_check_mem_start
+ 1:
+ #endif /* CONFIG_USE_OF */
+diff --git a/arch/arm/boot/dts/mediatek/Makefile b/arch/arm/boot/dts/mediatek/Makefile
+index 1957947cb..08384cb8c 100644
+--- a/arch/arm/boot/dts/mediatek/Makefile
++++ b/arch/arm/boot/dts/mediatek/Makefile
+@@ -12,4 +12,5 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += \
+ 	mt7623n-bananapi-bpi-r2.dtb \
+ 	mt7629-rfb.dtb \
+ 	mt8127-moose.dtb \
+-	mt8135-evbp1.dtb
++	mt8135-evbp1.dtb \
++	mt8317-lenovo-a1000f.dtb
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index 35a3430c7..8d7f36cc9 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -15,6 +15,15 @@ config MACH_MT2701
+ 	bool "MediaTek MT2701 SoCs support"
+ 	default ARCH_MEDIATEK
+ 
++config MACH_MT6577
++	bool "MediaTek MT6577/MT8317 SoCs support"
++	default ARCH_MEDIATEK
++	select HAVE_ARM_SCU
++	select HAVE_ARM_TWD if SMP
++	select CACHE_L2X0
++	select ARM_GIC
++	select MTK_TIMER
++
+ config MACH_MT6589
+ 	bool "MediaTek MT6589 SoCs support"
+ 	default ARCH_MEDIATEK
+diff --git a/arch/arm/mach-mediatek/Makefile b/arch/arm/mach-mediatek/Makefile
+index 90e08a422..3a16cd50b 100644
+--- a/arch/arm/mach-mediatek/Makefile
++++ b/arch/arm/mach-mediatek/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-obj-$(CONFIG_SMP)	+= platsmp.o
+-obj-y			+= mediatek.o
++obj-$(CONFIG_SMP)		+= platsmp.o
++obj-y				+= mediatek.o
++obj-$(CONFIG_MACH_MT6577)	+= mt6577.o mt6577_bootfb.o
+diff --git a/arch/arm/mach-mediatek/mt6577.c b/arch/arm/mach-mediatek/mt6577.c
+new file mode 100644
+index 000000000..25c6358f7
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt6577.c
+@@ -0,0 +1,323 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Device Tree support for MediaTek MT6577 / MT8317 SoC Family
++ *
++ * Ported to Linux 6.12 from Boris Lysov's linux-mt6577 tree.
++ */
++#include <asm/delay.h>
++#include <asm/smp.h>
++#include <asm/smp_scu.h>
++#include <asm/mach/arch.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
++#include <linux/spinlock.h>
++#include "mt6577.h"
++
++static const char * const mt6577_board_dt_compat[] = {
++	"mediatek,mt6577",
++	"mediatek,mt8317",
++	"mediatek,mt8377",
++	NULL,
++};
++
++#ifdef CONFIG_SMP
++static void __iomem *mtk_smp_base;
++static void __iomem *scu_base;
++static void __iomem *mcusys_base;
++static DEFINE_SPINLOCK(cpu1_pwr_ctr_lock);
++
++static int mt6577_map_smp_hw(void)
++{
++	struct device_node *node;
++
++	mtk_smp_base = ioremap(mtk_mt6577_boot.smp_base, MTK_SMP_REG_SIZE);
++	if (!mtk_smp_base) {
++		pr_err("%s: can't remap smp base %lx\n", __func__,
++		       mtk_mt6577_boot.smp_base);
++		return -EFAULT;
++	}
++
++	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6577-mcusys");
++	if (!node) {
++		pr_err("%s: missing mcusys in device tree\n", __func__);
++		iounmap(mtk_smp_base);
++		mtk_smp_base = NULL;
++		return -ENODEV;
++	}
++
++	mcusys_base = of_iomap(node, 0);
++	of_node_put(node);
++	if (!mcusys_base) {
++		pr_err("%s: can't remap mcusys registers\n", __func__);
++		iounmap(mtk_smp_base);
++		mtk_smp_base = NULL;
++		return -EFAULT;
++	}
++
++	node = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
++	if (!node) {
++		pr_err("%s: missing scu in device tree\n", __func__);
++		iounmap(mcusys_base);
++		mcusys_base = NULL;
++		iounmap(mtk_smp_base);
++		mtk_smp_base = NULL;
++		return -ENODEV;
++	}
++
++	scu_base = of_iomap(node, 0);
++	of_node_put(node);
++	if (!scu_base) {
++		pr_err("%s: can't remap scu registers\n", __func__);
++		iounmap(mcusys_base);
++		mcusys_base = NULL;
++		iounmap(mtk_smp_base);
++		mtk_smp_base = NULL;
++		return -EFAULT;
++	}
++
++	return 0;
++}
++
++static void mt6577_unmap_smp_hw(void)
++{
++	if (mtk_smp_base) {
++		iounmap(mtk_smp_base);
++		mtk_smp_base = NULL;
++	}
++
++	if (mcusys_base) {
++		iounmap(mcusys_base);
++		mcusys_base = NULL;
++	}
++
++	if (scu_base) {
++		iounmap(scu_base);
++		scu_base = NULL;
++	}
++}
++
++/*
++ * Reset CPU1 via SW_CPU_RST (RST_CTL0[1]) before bringing it online.
++ */
++static void mt6577_reset_cpu1(void)
++{
++	u32 val;
++
++	val = readl(mcusys_base + RST_CTL0);
++	writel(val | 0x2, mcusys_base + RST_CTL0);
++	udelay(10);
++	writel(val & ~0x2, mcusys_base + RST_CTL0);
++	udelay(10);
++}
++
++static void mt6577_power_on_cpu1(void)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&cpu1_pwr_ctr_lock, flags);
++	mb();
++
++	/* Set RST_CTL0[1] = 1 */
++	val = readl(mcusys_base + RST_CTL0) | 0x00000002;
++	writel(val, mcusys_base + RST_CTL0);
++
++	/* Set PWR_CTL1[15] = 1 to enable internal power supply */
++	val = readl(mcusys_base + PWR_CTL1) | 0x00008000;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++	udelay(32);
++
++	/* Set PWR_CTL1[3:0] = 0 to disable SRAM sleep mode */
++	val = readl(mcusys_base + PWR_CTL1) & 0xfffffff0;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++	mdelay(2);
++
++	/* Enable internal clock, RGU, and disable cell isolation */
++	val = readl(mcusys_base + PWR_CTL1) & 0xffffdfff;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	val = readl(mcusys_base + PWR_CTL1) & 0xffffefff;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	val = readl(mcusys_base + PWR_CTL1) & 0xffffbfff;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	/* Enable NEON1 power supply */
++	val = readl(mcusys_base + PWR_CTL1) | 0x00000800;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++	udelay(32);
++
++	val = readl(mcusys_base + PWR_CTL1) & 0xfffffdff;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) & 0xfffffeff;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) & 0xfffffbff;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	/* Deassert CPU1 reset */
++	val = readl(mcusys_base + RST_CTL0) & 0xfffffffd;
++	writel(val, mcusys_base + RST_CTL0);
++	mb();
++	udelay(10);
++
++	/* Set CPU1 power status in SCU to normal mode */
++	val = readl(scu_base + SCU_CPU_PWR_STATUS) & 0xfffffcff;
++	writel(val, scu_base + SCU_CPU_PWR_STATUS);
++
++	/* Clear PWR_CTL1[25:24] to bring CPU1 online */
++	val = readl(mcusys_base + PWR_CTL1) & 0xfcffffff;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++
++	spin_unlock_irqrestore(&cpu1_pwr_ctr_lock, flags);
++}
++
++#ifdef CONFIG_HOTPLUG_CPU
++static void mt6577_power_off_cpu1(void)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&cpu1_pwr_ctr_lock, flags);
++
++	/* Set PWR_CTL1[25:24] = 11 for shutdown mode */
++	val = readl(mcusys_base + PWR_CTL1) | 0x03000000;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	/* Wait for CPU1 WFI (PWR_MON[13] = 1) */
++	while (!(readl(mcusys_base + PWR_MON) & BIT(13)))
++		cpu_relax();
++
++	/* Turn off NEON1 */
++	val = readl(mcusys_base + PWR_CTL1) | 0x00000400;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) | 0x00000100;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) | 0x00000200;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) & 0xfffff7ff;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	/* Isolate cell, disable RGU and internal clock */
++	val = readl(mcusys_base + PWR_CTL1) | 0x00004000;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) | 0x00001000;
++	writel(val, mcusys_base + PWR_CTL1);
++	val = readl(mcusys_base + PWR_CTL1) | 0x00002000;
++	writel(val, mcusys_base + PWR_CTL1);
++
++	/* Enable SRAM sleep mode */
++	val = readl(mcusys_base + PWR_CTL1) | 0x0000000f;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++	mdelay(2);
++
++	/* Disable internal power supply */
++	val = readl(mcusys_base + PWR_CTL1) & 0xffff7fff;
++	writel(val, mcusys_base + PWR_CTL1);
++	mb();
++
++	spin_unlock_irqrestore(&cpu1_pwr_ctr_lock, flags);
++}
++
++static int mt6577_cpu_kill(unsigned int cpu)
++{
++	if (mt6577_map_smp_hw() != 0) {
++		pr_err("%s: can't kill CPU%d due to unmapped hw\n", __func__, cpu);
++		return 0;
++	}
++
++	mt6577_power_off_cpu1();
++	mt6577_unmap_smp_hw();
++
++	return 1;
++}
++#endif /* CONFIG_HOTPLUG_CPU */
++
++static void __init mt6577_smp_prepare_cpus(unsigned int max_cpus)
++{
++	if (mt6577_map_smp_hw() != 0)
++		return;
++
++	mt6577_reset_cpu1();
++	scu_enable(scu_base);
++
++	writel_relaxed(__pa_symbol(secondary_startup_arm),
++		       mtk_smp_base + mtk_mt6577_boot.jump_reg);
++}
++
++static int mt6577_boot_secondary(unsigned int cpu, struct task_struct *idle)
++{
++	if (!mtk_smp_base)
++		return -EINVAL;
++
++	if (!mtk_mt6577_boot.core_keys[cpu - 1])
++		return -EINVAL;
++
++	writel_relaxed(mtk_mt6577_boot.core_keys[cpu - 1],
++		       mtk_smp_base + mtk_mt6577_boot.core_regs[cpu - 1]);
++
++	mt6577_power_on_cpu1();
++	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++	mt6577_unmap_smp_hw();
++
++	return 0;
++}
++
++static const struct smp_operations mt6577_smp_ops __initconst = {
++	.smp_prepare_cpus	= mt6577_smp_prepare_cpus,
++	.smp_boot_secondary	= mt6577_boot_secondary,
++#ifdef CONFIG_HOTPLUG_CPU
++	.cpu_kill		= mt6577_cpu_kill,
++#endif
++};
++CPU_METHOD_OF_DECLARE(mt6577_smp_ops, "mediatek,mt6577-smp", &mt6577_smp_ops);
++#endif /* CONFIG_SMP */
++
++static void __init mt6577_init_machine(void)
++{
++	struct device_node *np;
++	void __iomem *wdt_base;
++	void __iomem *infracfg_base;
++
++	/*
++	 * Disarm LK's running hardware watchdog immediately so the tablet
++	 * cannot reset before mtk_wdt probes or userspace starts kicking it.
++	 */
++	wdt_base = ioremap(MT6577_WDT_PHYS_BASE, 0x20);
++	if (wdt_base) {
++		writel(MT6577_WDT_MODE_KEY, wdt_base + MT6577_WDT_MODE);
++		iounmap(wdt_base);
++		pr_info("mt6577: early-disabled hardware watchdog\n");
++	} else {
++		pr_warn("mt6577: failed to map watchdog for early disable\n");
++	}
++
++	/* Allow transactions to Accelerator Coherency Port (ACP). */
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6577-infracfg");
++	if (np) {
++		infracfg_base = of_iomap(np, 0);
++		if (infracfg_base) {
++			writel(0x00003333, infracfg_base + INFRACFG_ACP);
++			iounmap(infracfg_base);
++		}
++		of_node_put(np);
++	} else {
++		pr_warn("mt6577: no infracfg DT node, ACP transactions skipped\n");
++	}
++
++	of_platform_default_populate(NULL, NULL, NULL);
++}
++
++DT_MACHINE_START(MEDIATEK_MT6577_DT, "MediaTek MT6577/MT8317 SoC Family")
++	.dt_compat	= mt6577_board_dt_compat,
++	.init_machine	= mt6577_init_machine,
++	.l2c_aux_val	= 0x70400000,
++	.l2c_aux_mask	= 0x8fbfffff,
++MACHINE_END
+diff --git a/arch/arm/mach-mediatek/mt6577.h b/arch/arm/mach-mediatek/mt6577.h
+new file mode 100644
+index 000000000..f7b0202d8
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt6577.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * arch/arm/mach-mediatek/mt6577.h
++ *
++ * Author: Boris Lysov <arzamas-16@mail.ee>
++ */
++#ifndef __ARCH_ARM_MACH_MEDIATEK_MT6577_H
++#define __ARCH_ARM_MACH_MEDIATEK_MT6577_H
++
++#include "platsmp.h"
++
++/* SMP registers (mcusys offsets) */
++#define RST_CTL0		0x10
++#define PWR_CTL1		0x24
++#define PWR_MON			0xA8
++#define SCU_CPU_PWR_STATUS	0x08
++
++/* infrasys registers */
++#define INFRACFG_ACP		0xED0
++
++/* AP_RGU / Watchdog registers */
++#define MT6577_WDT_PHYS_BASE	0xC0000000
++#define MT6577_WDT_MODE		0x00
++#define MT6577_WDT_MODE_KEY	0x2200
++
++static const struct mtk_smp_boot_info mtk_mt6577_boot = {
++	0xc011a000, 0x0,
++	{ 0x534c4156 },
++	{ 0x8 },
++};
++
++#endif
+diff --git a/arch/arm/mach-mediatek/mt6577_bootfb.c b/arch/arm/mach-mediatek/mt6577_bootfb.c
+new file mode 100644
+index 000000000..7b31c886b
+--- /dev/null
++++ b/arch/arm/mach-mediatek/mt6577_bootfb.c
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Dynamic bootloader framebuffer discovery for MediaTek MT6577 / MT8317.
++ *
++ * Reads the live DPI scanout configuration left active by Little Kernel (LK)
++ * and registers a "simple-framebuffer" platform device for simpledrm.
++ */
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/of.h>
++#include <linux/platform_data/simplefb.h>
++#include <linux/platform_device.h>
++#include <linux/printk.h>
++
++#define MT6577_DPI_BASE		0xC208C000
++#define MT6577_DPI_SIZE		0x100
++
++#define DPI_REG_EN		0x00
++#define DPI_REG_CNTL		0x04
++#define DPI_REG_SIZE		0x10
++#define DPI_REG_FB_ADDR(i)	(0x30 + (i) * 8)
++#define DPI_REG_FB_STEP(i)	(0x34 + (i) * 8)
++#define DPI_REG_STATUS		0xA0
++
++#define MT6577_FALLBACK_FB_PHYS	0x3F600000
++#define MT6577_FALLBACK_WIDTH	1024
++#define MT6577_FALLBACK_HEIGHT	600
++#define MT6577_FALLBACK_STRIDE	(MT6577_FALLBACK_WIDTH * 3)
++
++static int __init mt6577_bootfb_init(void)
++{
++	struct simplefb_platform_data pdata = {};
++	struct resource res;
++	void __iomem *dpi;
++	u32 en, cntl, size, status;
++	u32 fb_addr[3], fb_step[3];
++	u32 idx, fb_phys, fb_stride, width, height, pxl_fmt;
++	struct platform_device *pdev;
++	int i;
++
++	if (!of_machine_is_compatible("mediatek,mt6577") &&
++	    !of_machine_is_compatible("mediatek,mt8317"))
++		return 0;
++
++	dpi = ioremap(MT6577_DPI_BASE, MT6577_DPI_SIZE);
++	if (!dpi) {
++		pr_err("mt6577_bootfb: ioremap(0x%08x) failed\n",
++		       MT6577_DPI_BASE);
++		return -ENOMEM;
++	}
++
++	en = readl(dpi + DPI_REG_EN);
++	cntl = readl(dpi + DPI_REG_CNTL);
++	size = readl(dpi + DPI_REG_SIZE);
++	status = readl(dpi + DPI_REG_STATUS);
++	for (i = 0; i < 3; i++) {
++		fb_addr[i] = readl(dpi + DPI_REG_FB_ADDR(i));
++		fb_step[i] = readl(dpi + DPI_REG_FB_STEP(i)) & 0xffff;
++	}
++	iounmap(dpi);
++
++	pr_info("mt6577_bootfb: EN=0x%08x CNTL=0x%08x SIZE=0x%08x STATUS=0x%08x\n",
++		en, cntl, size, status);
++	for (i = 0; i < 3; i++)
++		pr_info("mt6577_bootfb: FB[%d] addr=0x%08x step=%u\n",
++			i, fb_addr[i], fb_step[i]);
++
++	idx = (status >> 16) & 0x3;
++	if (idx >= 3 || fb_addr[idx] == 0)
++		idx = 0;
++
++	fb_phys = fb_addr[idx];
++	fb_stride = fb_step[idx];
++	width = size & 0xffff;
++	height = size >> 16;
++	pxl_fmt = (cntl >> 4) & 0x3;
++
++	if ((en & 0x1) == 0 ||
++	    width < 64 || width > 2048 ||
++	    height < 64 || height > 2048 ||
++	    fb_phys < 0x10000000 || fb_phys >= 0x40000000) {
++		pr_warn("mt6577_bootfb: invalid live DPI state (idx=%u phys=0x%08x %ux%u step=%u), using fallback 0x%08x\n",
++			idx, fb_phys, width, height, fb_stride,
++			MT6577_FALLBACK_FB_PHYS);
++		fb_phys = MT6577_FALLBACK_FB_PHYS;
++		width = MT6577_FALLBACK_WIDTH;
++		height = MT6577_FALLBACK_HEIGHT;
++		fb_stride = MT6577_FALLBACK_STRIDE;
++		pdata.format = "r8g8b8";
++	} else {
++		if (fb_stride == 0)
++			fb_stride = width * ((pxl_fmt == 0) ? 2 : 3);
++
++		if (fb_stride >= width * 4)
++			pdata.format = "x8r8g8b8";
++		else if (pxl_fmt == 1 || fb_stride >= width * 3)
++			pdata.format = "r8g8b8";
++		else
++			pdata.format = "r5g6b5";
++	}
++
++	pdata.width = width;
++	pdata.height = height;
++	pdata.stride = fb_stride;
++
++	res = DEFINE_RES_MEM(fb_phys, (resource_size_t)fb_stride * height);
++	pr_info("mt6577_bootfb: registering simple-framebuffer idx=%u phys=0x%08x size=0x%zx %ux%u stride=%u fmt=%s\n",
++		idx, fb_phys, (size_t)fb_stride * height,
++		width, height, fb_stride, pdata.format);
++
++	pdev = platform_device_register_resndata(NULL, "simple-framebuffer", 0,
++						 &res, 1, &pdata,
++						 sizeof(pdata));
++	if (IS_ERR(pdev)) {
++		pr_err("mt6577_bootfb: failed to register simple-framebuffer: %ld\n",
++		       PTR_ERR(pdev));
++		return PTR_ERR(pdev);
++	}
++
++	return 0;
++}
++arch_initcall_sync(mt6577_bootfb_init);
+diff --git a/arch/arm/mach-mediatek/platsmp.c b/arch/arm/mach-mediatek/platsmp.c
+index 16a4ee6c9..3f13a6b1c 100644
+--- a/arch/arm/mach-mediatek/platsmp.c
++++ b/arch/arm/mach-mediatek/platsmp.c
+@@ -13,15 +13,7 @@
+ #include <linux/string.h>
+ #include <linux/threads.h>
+ 
+-#define MTK_MAX_CPU		8
+-#define MTK_SMP_REG_SIZE	0x1000
+-
+-struct mtk_smp_boot_info {
+-	unsigned long smp_base;
+-	unsigned int jump_reg;
+-	unsigned int core_keys[MTK_MAX_CPU - 1];
+-	unsigned int core_regs[MTK_MAX_CPU - 1];
+-};
++#include "platsmp.h"
+ 
+ static const struct mtk_smp_boot_info mtk_mt8135_tz_boot = {
+ 	0x80002000, 0x3fc,
+diff --git a/arch/arm/mach-mediatek/platsmp.h b/arch/arm/mach-mediatek/platsmp.h
+new file mode 100644
+index 000000000..8f45912bb
+--- /dev/null
++++ b/arch/arm/mach-mediatek/platsmp.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * arch/arm/mach-mediatek/platsmp.h
++ */
++#ifndef __ARCH_ARM_MACH_MEDIATEK_PLATSMP_H
++#define __ARCH_ARM_MACH_MEDIATEK_PLATSMP_H
++
++#define MTK_MAX_CPU		8
++#define MTK_SMP_REG_SIZE	0x1000
++
++struct mtk_smp_boot_info {
++	unsigned long smp_base;
++	unsigned int jump_reg;
++	unsigned int core_keys[MTK_MAX_CPU - 1];
++	unsigned int core_regs[MTK_MAX_CPU - 1];
++};
++
++#endif
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 91d110646..7566920aa 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -64,6 +64,9 @@
+ #define DRV_NAME		"mtk-wdt"
+ #define DRV_VERSION		"1.0"
+ 
++#define MT6577_WDT_MODE_KEY	0x2200
++#define MT6577_WDT_SWSYS_RST_KEY	0x1500
++
+ #define MT7988_TOPRGU_SW_RST_NUM	24
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+@@ -74,6 +77,8 @@ struct mtk_wdt_dev {
+ 	void __iomem *wdt_base;
+ 	spinlock_t lock; /* protects WDT_SWSYSRST reg */
+ 	struct reset_controller_dev rcdev;
++	u32 wdt_mode_key;
++	u32 wdt_swsys_rst_key;
+ 	bool disable_wdt_extrst;
+ 	bool reset_by_toprgu;
+ 	bool has_swsysrst_en;
+@@ -81,6 +86,8 @@ struct mtk_wdt_dev {
+ 
+ struct mtk_wdt_data {
+ 	int toprgu_sw_rst_num;
++	u32 wdt_mode_key;
++	u32 wdt_swsys_rst_key;
+ 	bool has_swsysrst_en;
+ };
+ 
+@@ -88,6 +95,12 @@ static const struct mtk_wdt_data mt2712_data = {
+ 	.toprgu_sw_rst_num = MT2712_TOPRGU_SW_RST_NUM,
+ };
+ 
++static const struct mtk_wdt_data mt6577_data = {
++	.toprgu_sw_rst_num = -1,
++	.wdt_mode_key = MT6577_WDT_MODE_KEY,
++	.wdt_swsys_rst_key = MT6577_WDT_SWSYS_RST_KEY,
++};
++
+ static const struct mtk_wdt_data mt6735_data = {
+ 	.toprgu_sw_rst_num = MT6735_TOPRGU_RST_NUM,
+ };
+@@ -165,7 +178,7 @@ static int toprgu_reset_update(struct reset_controller_dev *rcdev,
+ 		tmp |= BIT(id);
+ 	else
+ 		tmp &= ~BIT(id);
+-	tmp |= WDT_SWSYS_RST_KEY;
++	tmp |= data->wdt_swsys_rst_key;
+ 	writel(tmp, data->wdt_base + WDT_SWSYSRST);
+ 
+ 	if (!assert && data->has_swsysrst_en)
+@@ -237,7 +250,7 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
+ 	/* Enable reset in order to issue a system reset instead of an IRQ */
+ 	reg = readl(wdt_base + WDT_MODE);
+ 	reg &= ~WDT_MODE_IRQ_EN;
+-	writel(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
++	writel(reg | mtk_wdt->wdt_mode_key, wdt_base + WDT_MODE);
+ 
+ 	while (1) {
+ 		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
+@@ -306,7 +319,7 @@ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
+ 
+ 	reg = readl(wdt_base + WDT_MODE);
+ 	reg &= ~WDT_MODE_EN;
+-	reg |= WDT_MODE_KEY;
++	reg |= mtk_wdt->wdt_mode_key;
+ 	iowrite32(reg, wdt_base + WDT_MODE);
+ 
+ 	return 0;
+@@ -332,7 +345,7 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
+ 		reg &= ~WDT_MODE_EXRST_EN;
+ 	if (mtk_wdt->reset_by_toprgu)
+ 		reg |= WDT_MODE_CNT_SEL;
+-	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
++	reg |= (WDT_MODE_EN | mtk_wdt->wdt_mode_key);
+ 	iowrite32(reg, wdt_base + WDT_MODE);
+ 
+ 	return 0;
+@@ -355,7 +368,7 @@ static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
+ 		return 0;
+ 	}
+ 
+-	reg |= WDT_MODE_KEY;
++	reg |= mtk_wdt->wdt_mode_key;
+ 	iowrite32(reg, wdt_base + WDT_MODE);
+ 
+ 	return mtk_wdt_set_timeout(wdd, wdd->timeout);
+@@ -412,6 +425,14 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 	if (IS_ERR(mtk_wdt->wdt_base))
+ 		return PTR_ERR(mtk_wdt->wdt_base);
+ 
++	wdt_data = of_device_get_match_data(dev);
++	mtk_wdt->wdt_mode_key = (wdt_data && wdt_data->wdt_mode_key) ?
++				wdt_data->wdt_mode_key : WDT_MODE_KEY;
++	mtk_wdt->wdt_swsys_rst_key = (wdt_data && wdt_data->wdt_swsys_rst_key) ?
++				     wdt_data->wdt_swsys_rst_key : WDT_SWSYS_RST_KEY;
++	if (wdt_data)
++		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
++
+ 	irq = platform_get_irq_optional(pdev, 0);
+ 	if (irq > 0) {
+ 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, 0, "wdt_bark",
+@@ -450,14 +471,11 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d)\n",
+ 		 mtk_wdt->wdt_dev.timeout, nowayout);
+ 
+-	wdt_data = of_device_get_match_data(dev);
+-	if (wdt_data) {
++	if (wdt_data && wdt_data->toprgu_sw_rst_num > 0) {
+ 		err = toprgu_register_reset_controller(pdev,
+ 						       wdt_data->toprgu_sw_rst_num);
+ 		if (err)
+ 			return err;
+-
+-		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
+ 	}
+ 
+ 	mtk_wdt->disable_wdt_extrst =
+@@ -493,6 +511,7 @@ static int mtk_wdt_resume(struct device *dev)
+ 
+ static const struct of_device_id mtk_wdt_dt_ids[] = {
+ 	{ .compatible = "mediatek,mt2712-wdt", .data = &mt2712_data },
++	{ .compatible = "mediatek,mt6577-wdt", .data = &mt6577_data },
+ 	{ .compatible = "mediatek,mt6589-wdt" },
+ 	{ .compatible = "mediatek,mt6735-wdt", .data = &mt6735_data },
+ 	{ .compatible = "mediatek,mt6795-wdt", .data = &mt6795_data },
+-- 
+2.98.0
+

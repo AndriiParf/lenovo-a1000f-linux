@@ -1,0 +1,1647 @@
+From bede70f8d4fcc0dd992b648eb060c7fb3fb79c16 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:45:24 +0200
+Subject: [PATCH 05/14] mt6577: stage 2B verified (gpio, eint, pwm-bl, mt6329
+ pmic, rtc, touch, keys, accel)
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index a585e2c16..fb9e911b6 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -277,4 +277,42 @@ i2c2: i2c@c1014000 {
+ 		#size-cells = <0>;
+ 		status = "disabled";
+ 	};
++
++	pio: gpio@c0005000 {
++		compatible = "mediatek,mt6577-gpio";
++		reg = <0xc0005000 0x1000>;
++		gpio-controller;
++		#gpio-cells = <2>;
++	};
++
++	eint: interrupt-controller@c000c000 {
++		compatible = "mediatek,mt6577-eint";
++		reg = <0xc000c000 0x200>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++		interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	rtc: rtc@c1003000 {
++		compatible = "mediatek,mt6577-rtc";
++		reg = <0xc1003000 0x80>;
++	};
++
++	pwm: pwm@c1008000 {
++		compatible = "mediatek,mt6577-pwm";
++		reg = <0xc1008000 0x300>;
++		clocks = <&pericfg CLK_PERI_PWM456>;
++		clock-names = "pwm456";
++		#pwm-cells = <3>;
++		status = "disabled";
++	};
++
++	keypad: keyboard@c100e000 {
++		compatible = "mediatek,mt6779-keypad";
++		reg = <0xc100e000 0x100>;
++		interrupts = <GIC_SPI 71 IRQ_TYPE_EDGE_FALLING>;
++		clocks = <&rtc_clk>;
++		clock-names = "kpd";
++		status = "disabled";
++	};
+ };
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 59ffcdb25..01c75b5d8 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -4,6 +4,7 @@
+  */
+ 
+ /dts-v1/;
++#include <dt-bindings/input/input.h>
+ #include "mt6577.dtsi"
+ 
+ / {
+@@ -53,6 +54,14 @@ vqmmc_1v8: regulator-vqmmc {
+ 		regulator-max-microvolt = <1800000>;
+ 		regulator-always-on;
+ 	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm 4 4000000 0>;
++		brightness-levels = <0 64>;
++		num-interpolated-steps = <64>;
++		default-brightness-level = <32>;
++	};
+ };
+ 
+ /* Lenovo IdeaTab A1000 uses 65 MHz UART clock */
+@@ -95,8 +104,47 @@ &mmc0 {
+ 	vmmc-supply = <&vmmc_3v3>;
+ };
+ 
++&mmc1 {
++	status = "okay";
++	bus-width = <4>;
++	max-frequency = <50000000>;
++	cap-sd-highspeed;
++	broken-cd;
++	no-sdio;
++	no-mmc;
++	vmmc-supply = <&mt6329_vmch>;
++	vqmmc-supply = <&mt6329_vgp>;
++};
++
++&pwm {
++	status = "okay";
++};
++
++&keypad {
++	status = "okay";
++	keypad,num-rows = <1>;
++	keypad,num-columns = <9>;
++	debounce-delay-ms = <32>;
++	linux,keymap = <
++		MATRIX_KEY(0, 0, KEY_VOLUMEUP)
++		MATRIX_KEY(0, 5, KEY_VOLUMEDOWN)
++	>;
++};
++
+ &i2c0 {
+ 	status = "okay";
++
++	touchscreen@14 {
++		compatible = "goodix,gt928";
++		reg = <0x14>;
++		interrupt-parent = <&eint>;
++		interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
++	};
++
++	accelerometer@f {
++		compatible = "kionix,kxtf9";
++		reg = <0x0f>;
++	};
+ };
+ 
+ &i2c1 {
+@@ -105,4 +153,33 @@ &i2c1 {
+ 
+ &i2c2 {
+ 	status = "okay";
++
++	pmic: pmic@60 {
++		compatible = "mediatek,mt6329-pmic";
++		reg = <0x60>;
++		interrupt-parent = <&eint>;
++		interrupts = <9 IRQ_TYPE_LEVEL_HIGH>;
++
++		regulators {
++			mt6329_vmc: vmc {
++				regulator-name = "vmc";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6329_vmch: vmch {
++				regulator-name = "vmch";
++				regulator-min-microvolt = <1300000>;
++				regulator-max-microvolt = <3300000>;
++			};
++
++			mt6329_vgp: vgp {
++				regulator-name = "vgp";
++				regulator-min-microvolt = <1300000>;
++				regulator-max-microvolt = <3300000>;
++			};
++		};
++	};
+ };
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index d93cd4f72..a52bd9313 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -1927,6 +1927,12 @@ config GPIO_VIRTUSER
+ 	  This driver is aimed as a helper in spotting any regressions in
+ 	  hot-unplug handling in GPIOLIB.
+ 
++config GPIO_MT6577
++	bool "MediaTek MT6577/MT8317 GPIO support"
++	depends on OF_GPIO
++	help
++	  Say Y here to enable the MediaTek MT6577/MT8317 GPIO controller.
++
+ endmenu
+ 
+ endif
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index 9fe91a876..5b59a2833 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -203,4 +203,5 @@ obj-$(CONFIG_GPIO_XRA1403)		+= gpio-xra1403.o
+ obj-$(CONFIG_GPIO_XTENSA)		+= gpio-xtensa.o
+ obj-$(CONFIG_GPIO_ZEVIO)		+= gpio-zevio.o
+ obj-$(CONFIG_GPIO_ZYNQ)			+= gpio-zynq.o
++obj-$(CONFIG_GPIO_MT6577)		+= gpio-mt6577.o
+ obj-$(CONFIG_GPIO_ZYNQMP_MODEPIN)	+= gpio-zynqmp-modepin.o
+diff --git a/drivers/gpio/gpio-mt6577.c b/drivers/gpio/gpio-mt6577.c
+new file mode 100644
+index 000000000..7a5a95888
+--- /dev/null
++++ b/drivers/gpio/gpio-mt6577.c
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * GPIO controller driver for MediaTek MT6577 / MT8317.
++ */
++
++#include <linux/bitops.h>
++#include <linux/gpio/driver.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define MT6577_NGPIO		216
++
++#define GPIO_DIR_BASE		0x0000
++#define GPIO_DOUT_BASE		0x0800
++#define GPIO_DIN_BASE		0x0a00
++#define GPIO_MODE_BASE		0x0c00
++
++#define GPIO_BANK_STRIDE	0x10
++#define GPIO_REG_VAL		0x00
++#define GPIO_REG_SET		0x04
++#define GPIO_REG_RST		0x08
++
++struct mt6577_gpio {
++	void __iomem *base;
++	struct gpio_chip gc;
++	raw_spinlock_t lock;
++};
++
++static void mt6577_gpio_set_mode_gpio(struct mt6577_gpio *priv,
++				      unsigned int offset)
++{
++	unsigned int bank = offset / 5;
++	unsigned int shift = (offset % 5) * 3;
++	unsigned long flags;
++	void __iomem *rst = priv->base + GPIO_MODE_BASE +
++			    bank * GPIO_BANK_STRIDE + GPIO_REG_RST;
++
++	raw_spin_lock_irqsave(&priv->lock, flags);
++	writew(0x7 << shift, rst);
++	raw_spin_unlock_irqrestore(&priv->lock, flags);
++}
++
++static int mt6577_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
++{
++	struct mt6577_gpio *priv = gpiochip_get_data(gc);
++	unsigned int bank = offset / 16;
++	u16 val = readw(priv->base + GPIO_DIR_BASE + bank * GPIO_BANK_STRIDE);
++
++	return (val & BIT(offset % 16)) ? GPIO_LINE_DIRECTION_OUT :
++					  GPIO_LINE_DIRECTION_IN;
++}
++
++static int mt6577_gpio_direction_input(struct gpio_chip *gc,
++				       unsigned int offset)
++{
++	struct mt6577_gpio *priv = gpiochip_get_data(gc);
++	unsigned int bank = offset / 16;
++	u16 bit = BIT(offset % 16);
++
++	mt6577_gpio_set_mode_gpio(priv, offset);
++	writew(bit, priv->base + GPIO_DIR_BASE + bank * GPIO_BANK_STRIDE +
++	       GPIO_REG_RST);
++	return 0;
++}
++
++static void mt6577_gpio_set(struct gpio_chip *gc, unsigned int offset,
++			    int value)
++{
++	struct mt6577_gpio *priv = gpiochip_get_data(gc);
++	unsigned int bank = offset / 16;
++	u16 bit = BIT(offset % 16);
++	unsigned int reg_ofs = value ? GPIO_REG_SET : GPIO_REG_RST;
++
++	writew(bit, priv->base + GPIO_DOUT_BASE + bank * GPIO_BANK_STRIDE +
++	       reg_ofs);
++}
++
++static int mt6577_gpio_direction_output(struct gpio_chip *gc,
++					unsigned int offset, int value)
++{
++	struct mt6577_gpio *priv = gpiochip_get_data(gc);
++	unsigned int bank = offset / 16;
++	u16 bit = BIT(offset % 16);
++
++	mt6577_gpio_set(gc, offset, value);
++	mt6577_gpio_set_mode_gpio(priv, offset);
++	writew(bit, priv->base + GPIO_DIR_BASE + bank * GPIO_BANK_STRIDE +
++	       GPIO_REG_SET);
++	return 0;
++}
++
++static int mt6577_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct mt6577_gpio *priv = gpiochip_get_data(gc);
++	unsigned int bank = offset / 16;
++	u16 val = readw(priv->base + GPIO_DIN_BASE + bank * GPIO_BANK_STRIDE);
++
++	return !!(val & BIT(offset % 16));
++}
++
++static int mt6577_gpio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6577_gpio *priv;
++	int ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	raw_spin_lock_init(&priv->lock);
++
++	/*
++	 * Do not alter pinmux modes here; LK configures DPI, I2C, USB, eMMC,
++	 * PWM, and EINT pins before Linux boots.
++	 */
++	priv->gc.label = dev_name(dev);
++	priv->gc.parent = dev;
++	priv->gc.fwnode = dev_fwnode(dev);
++	priv->gc.owner = THIS_MODULE;
++	priv->gc.get_direction = mt6577_gpio_get_direction;
++	priv->gc.direction_input = mt6577_gpio_direction_input;
++	priv->gc.direction_output = mt6577_gpio_direction_output;
++	priv->gc.get = mt6577_gpio_get;
++	priv->gc.set = mt6577_gpio_set;
++	priv->gc.base = -1;
++	priv->gc.ngpio = MT6577_NGPIO;
++	priv->gc.can_sleep = false;
++
++	ret = devm_gpiochip_add_data(dev, &priv->gc, priv);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "MT6577 GPIO registered (%u pins)\n", MT6577_NGPIO);
++	return 0;
++}
++
++static const struct of_device_id mt6577_gpio_of_match[] = {
++	{ .compatible = "mediatek,mt6577-gpio" },
++	{ }
++};
++
++static struct platform_driver mt6577_gpio_driver = {
++	.probe = mt6577_gpio_probe,
++	.driver = {
++		.name = "mt6577-gpio",
++		.of_match_table = mt6577_gpio_of_match,
++	},
++};
++builtin_platform_driver(mt6577_gpio_driver);
+diff --git a/drivers/i2c/busses/i2c-mt6577.c b/drivers/i2c/busses/i2c-mt6577.c
+index a561d7807..e97b6d58c 100644
+--- a/drivers/i2c/busses/i2c-mt6577.c
++++ b/drivers/i2c/busses/i2c-mt6577.c
+@@ -156,7 +156,7 @@ static int mt6577_i2c_do_msg(struct mt6577_i2c *i2c, struct i2c_msg *wr,
+ 		return -EOPNOTSUPP;
+ 	if (wlen > 255 || rlen > 255)
+ 		return -EOPNOTSUPP;
+-	if (is_wrrd && (wlen > I2C_FIFO_SIZE || rlen > 31))
++	if (is_wrrd && (wlen > I2C_FIFO_SIZE || rlen > I2C_FIFO_SIZE))
+ 		return -EOPNOTSUPP;
+ 
+ 	atomic_set(&i2c->trans_stop, 0);
+@@ -289,7 +289,7 @@ static int mt6577_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
+ 		    (msgs[i + 1].flags & I2C_M_RD) &&
+ 		    msgs[i].addr == msgs[i + 1].addr &&
+ 		    msgs[i].len > 0 && msgs[i].len <= I2C_FIFO_SIZE &&
+-		    msgs[i + 1].len > 0 && msgs[i + 1].len <= 31) {
++		    msgs[i + 1].len > 0 && msgs[i + 1].len <= I2C_FIFO_SIZE) {
+ 			ret = mt6577_i2c_do_msg(i2c, &msgs[i], &msgs[i + 1]);
+ 			if (ret)
+ 				goto out_clk;
+diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
+index 73d8979f9..38667cab0 100644
+--- a/drivers/irqchip/Kconfig
++++ b/drivers/irqchip/Kconfig
+@@ -741,4 +741,11 @@ config SUNPLUS_SP7021_INTC
+ 	  chained controller, routing all interrupt source in P-Chip to
+ 	  the primary controller on C-Chip.
+ 
++config MT6577_EINT
++	bool "MediaTek MT6577/MT8317 EINT controller"
++	select IRQ_DOMAIN
++	help
++	  Say Y here to enable the MediaTek MT6577/MT8317 external interrupt
++	  controller.
++
+ endmenu
+diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
+index e3679ec2b..354005369 100644
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -125,4 +125,5 @@ obj-$(CONFIG_WPCM450_AIC)		+= irq-wpcm450-aic.o
+ obj-$(CONFIG_IRQ_IDT3243X)		+= irq-idt3243x.o
+ obj-$(CONFIG_APPLE_AIC)			+= irq-apple-aic.o
+ obj-$(CONFIG_MCHP_EIC)			+= irq-mchp-eic.o
++obj-$(CONFIG_MT6577_EINT)		+= irq-mt6577-eint.o
+ obj-$(CONFIG_SUNPLUS_SP7021_INTC)	+= irq-sp7021-intc.o
+diff --git a/drivers/irqchip/irq-mt6577-eint.c b/drivers/irqchip/irq-mt6577-eint.c
+new file mode 100644
+index 000000000..738c49a65
+--- /dev/null
++++ b/drivers/irqchip/irq-mt6577-eint.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * External Interrupt (EINT) controller driver for MediaTek MT6577 / MT8317.
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip/chained_irq.h>
++#include <linux/irqdomain.h>
++#include <linux/mod_devicetable.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define MT6577_EINT_NR_IRQS	32
++
++#define EINT_STA		0x0000
++#define EINT_INTACK		0x0008
++#define EINT_MASK		0x0018
++#define EINT_MASK_SET		0x0020
++#define EINT_MASK_CLR		0x0028
++#define EINT_SENS		0x0030
++#define EINT_SENS_SET		0x0038
++#define EINT_SENS_CLR		0x0040
++#define EINT_D0EN		0x0060
++#define EINT_CON(n)		(0x0080 + 4 * (n))
++
++#define EINT_POL_BIT		BIT(11)
++
++struct mt6577_eint {
++	void __iomem *base;
++	struct irq_domain *domain;
++	raw_spinlock_t lock;
++};
++
++static void mt6577_eint_ack(struct irq_data *d)
++{
++	struct mt6577_eint *eint = irq_data_get_irq_chip_data(d);
++
++	writel(BIT(d->hwirq), eint->base + EINT_INTACK);
++}
++
++static void mt6577_eint_mask(struct irq_data *d)
++{
++	struct mt6577_eint *eint = irq_data_get_irq_chip_data(d);
++
++	writel(BIT(d->hwirq), eint->base + EINT_MASK_SET);
++}
++
++static void mt6577_eint_mask_ack(struct irq_data *d)
++{
++	struct mt6577_eint *eint = irq_data_get_irq_chip_data(d);
++	u32 bit = BIT(d->hwirq);
++
++	writel(bit, eint->base + EINT_MASK_SET);
++	writel(bit, eint->base + EINT_INTACK);
++}
++
++static void mt6577_eint_unmask(struct irq_data *d)
++{
++	struct mt6577_eint *eint = irq_data_get_irq_chip_data(d);
++	u32 bit = BIT(d->hwirq);
++
++	if (irqd_is_level_type(d))
++		writel(bit, eint->base + EINT_INTACK);
++	writel(bit, eint->base + EINT_MASK_CLR);
++}
++
++static int mt6577_eint_set_type(struct irq_data *d, unsigned int type)
++{
++	struct mt6577_eint *eint = irq_data_get_irq_chip_data(d);
++	u32 bit = BIT(d->hwirq);
++	unsigned long flags;
++	bool is_level;
++	bool pos_pol;
++	u32 con;
++
++	switch (type & IRQ_TYPE_SENSE_MASK) {
++	case IRQ_TYPE_EDGE_RISING:
++		is_level = false;
++		pos_pol = true;
++		break;
++	case IRQ_TYPE_EDGE_FALLING:
++		is_level = false;
++		pos_pol = false;
++		break;
++	case IRQ_TYPE_LEVEL_HIGH:
++		is_level = true;
++		pos_pol = true;
++		break;
++	case IRQ_TYPE_LEVEL_LOW:
++		is_level = true;
++		pos_pol = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	raw_spin_lock_irqsave(&eint->lock, flags);
++
++	writel(bit, eint->base + EINT_MASK_SET);
++	writel(bit, eint->base + (is_level ? EINT_SENS_SET : EINT_SENS_CLR));
++
++	con = readl(eint->base + EINT_CON(d->hwirq));
++	if (pos_pol)
++		con |= EINT_POL_BIT;
++	else
++		con &= ~EINT_POL_BIT;
++	writel(con, eint->base + EINT_CON(d->hwirq));
++
++	/* Route this EINT line to AP CPU domain 0 */
++	writel(readl(eint->base + EINT_D0EN) | bit, eint->base + EINT_D0EN);
++
++	udelay(20);
++	writel(bit, eint->base + EINT_INTACK);
++
++	irq_set_handler_locked(d, is_level ? handle_level_irq :
++					     handle_edge_irq);
++
++	raw_spin_unlock_irqrestore(&eint->lock, flags);
++	return 0;
++}
++
++static struct irq_chip mt6577_eint_chip = {
++	.name		= "mt6577-eint",
++	.irq_ack	= mt6577_eint_ack,
++	.irq_mask	= mt6577_eint_mask,
++	.irq_mask_ack	= mt6577_eint_mask_ack,
++	.irq_unmask	= mt6577_eint_unmask,
++	.irq_set_type	= mt6577_eint_set_type,
++};
++
++static int mt6577_eint_domain_map(struct irq_domain *d, unsigned int virq,
++				  irq_hw_number_t hw)
++{
++	struct mt6577_eint *eint = d->host_data;
++
++	irq_set_chip_and_handler(virq, &mt6577_eint_chip, handle_level_irq);
++	irq_set_chip_data(virq, eint);
++	irq_set_probe(virq);
++	return 0;
++}
++
++static const struct irq_domain_ops mt6577_eint_domain_ops = {
++	.map	= mt6577_eint_domain_map,
++	.xlate	= irq_domain_xlate_twocell,
++};
++
++static void mt6577_eint_irq_handler(struct irq_desc *desc)
++{
++	struct mt6577_eint *eint = irq_desc_get_handler_data(desc);
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++	unsigned long pending;
++	int hwirq;
++
++	chained_irq_enter(chip, desc);
++
++	pending = readl(eint->base + EINT_STA) &
++		  ~readl(eint->base + EINT_MASK);
++	for_each_set_bit(hwirq, &pending, MT6577_EINT_NR_IRQS)
++		generic_handle_domain_irq(eint->domain, hwirq);
++
++	chained_irq_exit(chip, desc);
++}
++
++static int mt6577_eint_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6577_eint *eint;
++	int parent_irq;
++
++	eint = devm_kzalloc(dev, sizeof(*eint), GFP_KERNEL);
++	if (!eint)
++		return -ENOMEM;
++
++	eint->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(eint->base))
++		return PTR_ERR(eint->base);
++
++	parent_irq = platform_get_irq(pdev, 0);
++	if (parent_irq < 0)
++		return parent_irq;
++
++	raw_spin_lock_init(&eint->lock);
++
++	writel(0xffffffff, eint->base + EINT_MASK_SET);
++	writel(0xffffffff, eint->base + EINT_INTACK);
++	writel(0, eint->base + EINT_D0EN);
++
++	eint->domain = irq_domain_add_linear(dev->of_node, MT6577_EINT_NR_IRQS,
++					     &mt6577_eint_domain_ops, eint);
++	if (!eint->domain)
++		return -ENOMEM;
++
++	irq_set_chained_handler_and_data(parent_irq, mt6577_eint_irq_handler,
++					 eint);
++
++	dev_info(dev, "MT6577 EINT registered (%d lines, parent irq %d)\n",
++		 MT6577_EINT_NR_IRQS, parent_irq);
++	return 0;
++}
++
++static const struct of_device_id mt6577_eint_of_match[] = {
++	{ .compatible = "mediatek,mt6577-eint" },
++	{ }
++};
++
++static struct platform_driver mt6577_eint_driver = {
++	.probe = mt6577_eint_probe,
++	.driver = {
++		.name = "mt6577-eint",
++		.of_match_table = mt6577_eint_of_match,
++	},
++};
++builtin_platform_driver(mt6577_eint_driver);
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index ba9b05312..da21ae3e6 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -1181,11 +1181,19 @@ static void msdc_recheck_sdio_irq(struct msdc_host *host)
+ 
+ static void msdc_track_cmd_data(struct msdc_host *host, struct mmc_command *cmd)
+ {
++	struct mmc_host *mmc = mmc_from_priv(host);
++
+ 	if (host->error &&
+ 	    ((!mmc_op_tuning(cmd->opcode) && !host->hs400_tuning) ||
+-	     cmd->error == -ETIMEDOUT))
+-		dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
+-			 __func__, cmd->opcode, cmd->arg, host->error);
++	     cmd->error == -ETIMEDOUT)) {
++		if ((mmc->caps & MMC_CAP_NEEDS_POLL) && !mmc->card &&
++		    host->error == REQ_CMD_TMO)
++			dev_dbg(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
++				__func__, cmd->opcode, cmd->arg, host->error);
++		else
++			dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
++				 __func__, cmd->opcode, cmd->arg, host->error);
++	}
+ }
+ 
+ static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index bcfa63fb9..8897a2699 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1018,4 +1018,12 @@ config FUEL_GAUGE_MM8013
+ 	  the state of charge, temperature, cycle count, actual and design
+ 	  capacity, etc.
+ 
++config MT6329_POWER
++	tristate "MediaTek MT6329 PMIC power/key/battery/LDO driver"
++	depends on I2C && INPUT && REGULATOR
++	select REGMAP_I2C
++	help
++	  Say Y here to enable power key, battery/USB power supply monitoring,
++	  and VMC/VMCH LDO regulators for the MediaTek MT6329 PMIC.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 6673860ff..70324e8e6 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -116,4 +116,5 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_MT6329_POWER)	+= mt6329-power.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+diff --git a/drivers/power/supply/mt6329-power.c b/drivers/power/supply/mt6329-power.c
+new file mode 100644
+index 000000000..0a897c8c7
+--- /dev/null
++++ b/drivers/power/supply/mt6329-power.c
+@@ -0,0 +1,504 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6329 PMIC power-key, battery/USB power supply, and
++ * microSD LDO regulator driver (I2C bank0 @ 0x60).
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++
++#define MT6329_REG_CID0			0x00
++#define MT6329_REG_CID1			0x01
++#define MT6329_CID0_VAL			0x29
++
++#define MT6329_BANK1_ADDR		0x61
++#define MT6329_BANK1_TEST_CON12		0x0c
++#define MT6329_PWRKEY_RST_EN		BIT(4)
++#define MT6329_PWRKEY_RST_TD_MASK	GENMASK(2, 1) /* 0=8s, 1=11s, 2=14s, 3=5s */
++#define MT6329_PWRRST_TMR_DIS		BIT(0)
++
++#define MT6329_REG_CHRSTATUS		0x09
++#define MT6329_CHRSTATUS_PWRKEY_DEB	BIT(3)
++#define MT6329_CHRSTATUS_CHRDET		BIT(5)
++
++#define MT6329_REG_INT_CON0		0x16
++#define MT6329_REG_INT_CON1		0x17
++#define MT6329_REG_INT_CON2		0x18
++#define MT6329_INT_PWRKEY_BIT		BIT(1)
++#define MT6329_INT_CHRDET_BIT		BIT(6)
++
++#define MT6329_REG_INT_STATUS5		0x19
++#define MT6329_REG_INT_STATUS6		0x1a
++#define MT6329_REG_INT_STATUS7		0x1b
++
++#define MT6329_REG_LDO_VMC_CON1		0xa7
++#define MT6329_REG_LDO_VMCH_CON1	0xab
++#define MT6329_REG_LDO_VGP_CON1		0xaf
++
++#define MT6329_REG_AUXADC_CON1		0xdb
++#define MT6329_AUXADC_CH0_RDY		BIT(7)
++#define MT6329_REG_AUXADC_CON12		0xe6
++#define MT6329_REG_AUXADC_CON13		0xe7
++#define MT6329_REG_AUXADC_CON14		0xe8
++#define MT6329_REG_AUXADC_CON15		0xe9
++
++struct mt6329_power {
++	struct device *dev;
++	struct regmap *regmap;
++	struct input_dev *pwrkey;
++	struct power_supply *bat_psy;
++	struct power_supply *usb_psy;
++	struct mutex adc_lock;
++};
++
++static const struct regmap_config mt6329_regmap_cfg = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
++};
++
++static const unsigned int mt6329_vmc_volt_table[] = {
++	1300000, 1500000, 1800000, 2500000,
++	2800000, 3000000, 3300000, 3300000,
++};
++
++static const struct regulator_ops mt6329_ldo_ops = {
++	.list_voltage = regulator_list_voltage_table,
++	.map_voltage = regulator_map_voltage_ascend,
++	.get_voltage_sel = regulator_get_voltage_sel_regmap,
++	.set_voltage_sel = regulator_set_voltage_sel_regmap,
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++	.is_enabled = regulator_is_enabled_regmap,
++};
++
++static const struct regulator_desc mt6329_regulators[] = {
++	{
++		.name = "vmc",
++		.of_match = "vmc",
++		.regulators_node = "regulators",
++		.ops = &mt6329_ldo_ops,
++		.type = REGULATOR_VOLTAGE,
++		.id = 0,
++		.owner = THIS_MODULE,
++		.enable_reg = MT6329_REG_LDO_VMC_CON1,
++		.enable_mask = BIT(0),
++		.vsel_reg = MT6329_REG_LDO_VMC_CON1,
++		.vsel_mask = GENMASK(6, 4),
++		.n_voltages = ARRAY_SIZE(mt6329_vmc_volt_table),
++		.volt_table = mt6329_vmc_volt_table,
++	},
++	{
++		.name = "vmch",
++		.of_match = "vmch",
++		.regulators_node = "regulators",
++		.ops = &mt6329_ldo_ops,
++		.type = REGULATOR_VOLTAGE,
++		.id = 1,
++		.owner = THIS_MODULE,
++		.enable_reg = MT6329_REG_LDO_VMCH_CON1,
++		.enable_mask = BIT(0),
++		.vsel_reg = MT6329_REG_LDO_VMCH_CON1,
++		.vsel_mask = GENMASK(6, 4),
++		.n_voltages = ARRAY_SIZE(mt6329_vmc_volt_table),
++		.volt_table = mt6329_vmc_volt_table,
++	},
++	{
++		.name = "vgp",
++		.of_match = "vgp",
++		.regulators_node = "regulators",
++		.ops = &mt6329_ldo_ops,
++		.type = REGULATOR_VOLTAGE,
++		.id = 2,
++		.owner = THIS_MODULE,
++		.enable_reg = MT6329_REG_LDO_VGP_CON1,
++		.enable_mask = BIT(0),
++		.vsel_reg = MT6329_REG_LDO_VGP_CON1,
++		.vsel_mask = GENMASK(6, 4),
++		.n_voltages = ARRAY_SIZE(mt6329_vmc_volt_table),
++		.volt_table = mt6329_vmc_volt_table,
++	},
++};
++
++static int mt6329_is_chr_det(struct mt6329_power *priv)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(priv->regmap, MT6329_REG_CHRSTATUS, &val);
++	if (ret)
++		return ret;
++
++	return !!(val & MT6329_CHRSTATUS_CHRDET);
++}
++
++static int mt6329_read_vbat_mv(struct mt6329_power *priv)
++{
++	unsigned int lo, hi, st;
++	int i, retry, ret, sum = 0;
++
++	mutex_lock(&priv->adc_lock);
++
++	ret = regmap_update_bits(priv->regmap, MT6329_REG_AUXADC_CON15,
++				 0xf0, 0x10);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < 4; i++) {
++		ret = regmap_write(priv->regmap, MT6329_REG_AUXADC_CON14, 0x02);
++		if (ret)
++			goto out;
++		ret = regmap_write(priv->regmap, MT6329_REG_AUXADC_CON14, 0x03);
++		if (ret)
++			goto out;
++
++		for (retry = 0; retry < 50; retry++) {
++			ret = regmap_read(priv->regmap, MT6329_REG_AUXADC_CON1,
++					  &st);
++			if (ret)
++				goto out;
++			if (st & MT6329_AUXADC_CH0_RDY)
++				break;
++			usleep_range(500, 1000);
++		}
++		if (retry == 50) {
++			ret = -ETIMEDOUT;
++			goto out;
++		}
++
++		ret = regmap_read(priv->regmap, MT6329_REG_AUXADC_CON12, &lo);
++		if (ret)
++			goto out;
++		ret = regmap_read(priv->regmap, MT6329_REG_AUXADC_CON13, &hi);
++		if (ret)
++			goto out;
++
++		sum += ((hi & 0x03) << 8) | (lo & 0xff);
++	}
++
++	ret = ((sum / 4) * 4 * 1200) / 1024;
++out:
++	mutex_unlock(&priv->adc_lock);
++	return ret;
++}
++
++static int mt6329_vbat_to_cap(int mv)
++{
++	static const struct {
++		int mv;
++		int pct;
++	} table[] = {
++		{ 3400, 0 },
++		{ 3600, 10 },
++		{ 3700, 25 },
++		{ 3800, 50 },
++		{ 3950, 75 },
++		{ 4100, 95 },
++		{ 4180, 100 },
++	};
++	int i;
++
++	if (mv <= table[0].mv)
++		return 0;
++	if (mv >= table[ARRAY_SIZE(table) - 1].mv)
++		return 100;
++
++	for (i = 1; i < ARRAY_SIZE(table); i++) {
++		if (mv <= table[i].mv) {
++			int dv = table[i].mv - table[i - 1].mv;
++			int dp = table[i].pct - table[i - 1].pct;
++
++			return table[i - 1].pct +
++			       ((mv - table[i - 1].mv) * dp) / dv;
++		}
++	}
++
++	return 100;
++}
++
++static enum power_supply_property mt6329_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_HEALTH,
++};
++
++static int mt6329_bat_get_prop(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct mt6329_power *priv = power_supply_get_drvdata(psy);
++	int vbat, chr;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = POWER_SUPPLY_HEALTH_GOOD;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		vbat = mt6329_read_vbat_mv(priv);
++		if (vbat < 0)
++			return vbat;
++		val->intval = vbat * 1000;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		vbat = mt6329_read_vbat_mv(priv);
++		if (vbat < 0)
++			return vbat;
++		val->intval = mt6329_vbat_to_cap(vbat);
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		chr = mt6329_is_chr_det(priv);
++		if (chr < 0)
++			return chr;
++		if (!chr) {
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++			return 0;
++		}
++		vbat = mt6329_read_vbat_mv(priv);
++		if (vbat < 0)
++			return vbat;
++		val->intval = (vbat >= 4160) ? POWER_SUPPLY_STATUS_FULL :
++					       POWER_SUPPLY_STATUS_CHARGING;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc mt6329_bat_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = mt6329_bat_props,
++	.num_properties = ARRAY_SIZE(mt6329_bat_props),
++	.get_property = mt6329_bat_get_prop,
++};
++
++static enum power_supply_property mt6329_usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static int mt6329_usb_get_prop(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct mt6329_power *priv = power_supply_get_drvdata(psy);
++	int chr;
++
++	if (psp != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++
++	chr = mt6329_is_chr_det(priv);
++	if (chr < 0)
++		return chr;
++
++	val->intval = chr;
++	return 0;
++}
++
++static const struct power_supply_desc mt6329_usb_desc = {
++	.name = "usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = mt6329_usb_props,
++	.num_properties = ARRAY_SIZE(mt6329_usb_props),
++	.get_property = mt6329_usb_get_prop,
++};
++
++static irqreturn_t mt6329_irq_thread(int irq, void *data)
++{
++	struct mt6329_power *priv = data;
++	unsigned int st0 = 0, st1 = 0, st2 = 0, chrstat;
++	int ret;
++
++	regmap_read(priv->regmap, MT6329_REG_INT_STATUS5, &st0);
++	regmap_read(priv->regmap, MT6329_REG_INT_STATUS6, &st1);
++	regmap_read(priv->regmap, MT6329_REG_INT_STATUS7, &st2);
++
++	if (st0 & MT6329_INT_PWRKEY_BIT) {
++		ret = regmap_read(priv->regmap, MT6329_REG_CHRSTATUS, &chrstat);
++		if (!ret) {
++			bool pressed = !(chrstat & MT6329_CHRSTATUS_PWRKEY_DEB);
++
++			input_report_key(priv->pwrkey, KEY_POWER, pressed);
++			input_sync(priv->pwrkey);
++		}
++	}
++
++	if (st0 & MT6329_INT_CHRDET_BIT) {
++		if (priv->bat_psy)
++			power_supply_changed(priv->bat_psy);
++		if (priv->usb_psy)
++			power_supply_changed(priv->usb_psy);
++	}
++
++	if (st0)
++		regmap_write(priv->regmap, MT6329_REG_INT_STATUS5, st0);
++	if (st1)
++		regmap_write(priv->regmap, MT6329_REG_INT_STATUS6, st1);
++	if (st2)
++		regmap_write(priv->regmap, MT6329_REG_INT_STATUS7, st2);
++
++	return IRQ_HANDLED;
++}
++
++static int mt6329_power_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct mt6329_power *priv;
++	struct power_supply_config psy_cfg = {};
++	struct regulator_config rcfg = {};
++	unsigned int cid0, cid1;
++	int i, ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	mutex_init(&priv->adc_lock);
++
++	priv->regmap = devm_regmap_init_i2c(client, &mt6329_regmap_cfg);
++	if (IS_ERR(priv->regmap))
++		return PTR_ERR(priv->regmap);
++
++	ret = regmap_read(priv->regmap, MT6329_REG_CID0, &cid0);
++	if (ret)
++		return ret;
++	ret = regmap_read(priv->regmap, MT6329_REG_CID1, &cid1);
++	if (ret)
++		return ret;
++
++	if (cid0 != MT6329_CID0_VAL) {
++		dev_err(dev, "unexpected MT6329 CID0=0x%02x (expected 0x%02x)\n",
++			cid0, MT6329_CID0_VAL);
++		return -ENODEV;
++	}
++
++	dev_info(dev, "MT6329 PMIC detected (CID0=0x%02x CID1=0x%02x)\n",
++		 cid0, cid1);
++
++	/* Enable hardware 8s long-press PWRKEY reset in Bank 1 (0x61) */
++	{
++		struct i2c_client *bank1;
++
++		bank1 = devm_i2c_new_dummy_device(dev, client->adapter,
++						  MT6329_BANK1_ADDR);
++		if (!IS_ERR(bank1)) {
++			int val = i2c_smbus_read_byte_data(bank1,
++						MT6329_BANK1_TEST_CON12);
++			if (val >= 0) {
++				val = (val & ~(MT6329_PWRKEY_RST_TD_MASK |
++					       MT6329_PWRRST_TMR_DIS)) |
++				      MT6329_PWRKEY_RST_EN;
++				i2c_smbus_write_byte_data(bank1,
++						MT6329_BANK1_TEST_CON12, val);
++				dev_info(dev,
++					 "MT6329 hardware 8s PWRKEY reset enabled (bank1[0x0c]=0x%02x)\n",
++					 val);
++			}
++		}
++	}
++
++	/* Register microSD LDO regulators (vmc, vmch) */
++	rcfg.dev = dev;
++	rcfg.regmap = priv->regmap;
++	for (i = 0; i < ARRAY_SIZE(mt6329_regulators); i++) {
++		struct regulator_dev *rdev;
++
++		rdev = devm_regulator_register(dev, &mt6329_regulators[i],
++					       &rcfg);
++		if (IS_ERR(rdev))
++			return dev_err_probe(dev, PTR_ERR(rdev),
++					     "failed to register regulator %s\n",
++					     mt6329_regulators[i].name);
++	}
++
++	/* Register battery and USB power supplies */
++	psy_cfg.drv_data = priv;
++	psy_cfg.fwnode = dev_fwnode(dev);
++	priv->bat_psy = devm_power_supply_register(dev, &mt6329_bat_desc,
++						   &psy_cfg);
++	if (IS_ERR(priv->bat_psy))
++		return PTR_ERR(priv->bat_psy);
++
++	priv->usb_psy = devm_power_supply_register(dev, &mt6329_usb_desc,
++						   &psy_cfg);
++	if (IS_ERR(priv->usb_psy))
++		return PTR_ERR(priv->usb_psy);
++
++	/* Register power key input device */
++	priv->pwrkey = devm_input_allocate_device(dev);
++	if (!priv->pwrkey)
++		return -ENOMEM;
++
++	priv->pwrkey->name = "mt6329-pwrkey";
++	priv->pwrkey->id.bustype = BUS_I2C;
++	input_set_capability(priv->pwrkey, EV_KEY, KEY_POWER);
++
++	ret = input_register_device(priv->pwrkey);
++	if (ret)
++		return ret;
++
++	/* Mask unused PMIC interrupt banks, clear pending, enable PWRKEY + CHRDET */
++	regmap_write(priv->regmap, MT6329_REG_INT_CON0,
++		     MT6329_INT_PWRKEY_BIT | MT6329_INT_CHRDET_BIT);
++	regmap_write(priv->regmap, MT6329_REG_INT_CON1, 0x00);
++	regmap_write(priv->regmap, MT6329_REG_INT_CON2, 0x00);
++	regmap_write(priv->regmap, MT6329_REG_INT_STATUS5, 0xff);
++	regmap_write(priv->regmap, MT6329_REG_INT_STATUS6, 0xff);
++	regmap_write(priv->regmap, MT6329_REG_INT_STATUS7, 0xff);
++
++	if (client->irq > 0) {
++		ret = devm_request_threaded_irq(dev, client->irq, NULL,
++						mt6329_irq_thread,
++						IRQF_ONESHOT,
++						"mt6329-pmic", priv);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request PMIC irq %d\n",
++					     client->irq);
++	}
++
++	return 0;
++}
++
++static const struct of_device_id mt6329_of_match[] = {
++	{ .compatible = "mediatek,mt6329-pmic" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6329_of_match);
++
++static const struct i2c_device_id mt6329_id[] = {
++	{ "mt6329-pmic" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, mt6329_id);
++
++static struct i2c_driver mt6329_power_driver = {
++	.driver = {
++		.name = "mt6329-power",
++		.of_match_table = mt6329_of_match,
++	},
++	.probe = mt6329_power_probe,
++	.id_table = mt6329_id,
++};
++module_i2c_driver(mt6329_power_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6329 PMIC power/key/battery/LDO driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pwm/Kconfig b/drivers/pwm/Kconfig
+index 0915c1e7d..fa1d9024e 100644
+--- a/drivers/pwm/Kconfig
++++ b/drivers/pwm/Kconfig
+@@ -745,4 +745,11 @@ config PWM_XILINX
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pwm-xilinx.
+ 
++config PWM_MT6577
++	tristate "MediaTek MT6577/MT8317 PWM support"
++	depends on OF && COMMON_CLK
++	help
++	  Say Y here to enable the MediaTek MT6577/MT8317 PWM driver using
++	  64-bit FIFO duty mode.
++
+ endif
+diff --git a/drivers/pwm/Makefile b/drivers/pwm/Makefile
+index 9081e0c0e..babe3a7fa 100644
+--- a/drivers/pwm/Makefile
++++ b/drivers/pwm/Makefile
+@@ -68,4 +68,5 @@ obj-$(CONFIG_PWM_TWL)		+= pwm-twl.o
+ obj-$(CONFIG_PWM_TWL_LED)	+= pwm-twl-led.o
+ obj-$(CONFIG_PWM_VISCONTI)	+= pwm-visconti.o
+ obj-$(CONFIG_PWM_VT8500)	+= pwm-vt8500.o
++obj-$(CONFIG_PWM_MT6577)	+= pwm-mt6577.o
+ obj-$(CONFIG_PWM_XILINX)	+= pwm-xilinx.o
+diff --git a/drivers/pwm/pwm-mt6577.c b/drivers/pwm/pwm-mt6577.c
+new file mode 100644
+index 000000000..417b4bd05
+--- /dev/null
++++ b/drivers/pwm/pwm-mt6577.c
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PWM driver for MediaTek MT6577 / MT8317 (64-bit FIFO duty mode).
++ */
++
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/pwm.h>
++#include <linux/spinlock.h>
++
++#define MT6577_PWM_NUM		7
++#define MT6577_PWM_ENABLE	0x0000
++
++#define PWM_CON			0x00
++#define PWM_HDUR		0x04
++#define PWM_LDUR		0x08
++#define PWM_SEND_DATA0		0x20
++#define PWM_SEND_DATA1		0x24
++#define PWM_WAVE_NUM		0x28
++
++/* CLKDIV=0, CLKSEL=1, OLD_MODE=0, STOP_BITS=63 (verified live on PWM5) */
++#define MT6577_PWM_FIFO_CON	0x00007e08
++
++static const unsigned int mt6577_pwm_offsets[MT6577_PWM_NUM] = {
++	0x0010, 0x0050, 0x0090, 0x00d0, 0x0110, 0x0150, 0x0190,
++};
++
++struct mt6577_pwm {
++	void __iomem *base;
++	struct clk *clk;
++	spinlock_t lock;
++};
++
++static void mt6577_pwm_clk_disable(void *data)
++{
++	clk_disable_unprepare(data);
++}
++
++static int mt6577_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
++			    const struct pwm_state *state)
++{
++	struct mt6577_pwm *priv = pwmchip_get_drvdata(chip);
++	void __iomem *ch_base = priv->base + mt6577_pwm_offsets[pwm->hwpwm];
++	unsigned long flags;
++	u32 val, level;
++	u64 bits;
++
++	if (state->polarity != PWM_POLARITY_NORMAL)
++		return -EINVAL;
++
++	level = state->period ?
++		DIV_ROUND_CLOSEST_ULL(state->duty_cycle * 64, state->period) :
++		0;
++	if (level > 64)
++		level = 64;
++
++	spin_lock_irqsave(&priv->lock, flags);
++
++	val = readl(priv->base + MT6577_PWM_ENABLE);
++	if (!state->enabled || level == 0) {
++		val &= ~BIT(pwm->hwpwm);
++		writel(val, priv->base + MT6577_PWM_ENABLE);
++		spin_unlock_irqrestore(&priv->lock, flags);
++		return 0;
++	}
++
++	bits = (level >= 64) ? ~0ULL : ((1ULL << level) - 1);
++
++	writel(MT6577_PWM_FIFO_CON, ch_base + PWM_CON);
++	writel(1, ch_base + PWM_HDUR);
++	writel(1, ch_base + PWM_LDUR);
++	writel(0, ch_base + PWM_WAVE_NUM);
++	writel(lower_32_bits(bits), ch_base + PWM_SEND_DATA0);
++	writel(upper_32_bits(bits), ch_base + PWM_SEND_DATA1);
++
++	val |= BIT(pwm->hwpwm);
++	writel(val, priv->base + MT6577_PWM_ENABLE);
++
++	spin_unlock_irqrestore(&priv->lock, flags);
++	return 0;
++}
++
++static int mt6577_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
++				struct pwm_state *state)
++{
++	struct mt6577_pwm *priv = pwmchip_get_drvdata(chip);
++	void __iomem *ch_base = priv->base + mt6577_pwm_offsets[pwm->hwpwm];
++	u32 en, d0, d1, bits;
++
++	en = readl(priv->base + MT6577_PWM_ENABLE);
++	state->enabled = !!(en & BIT(pwm->hwpwm));
++	state->polarity = PWM_POLARITY_NORMAL;
++	state->period = 4000000;
++
++	d0 = readl(ch_base + PWM_SEND_DATA0);
++	d1 = readl(ch_base + PWM_SEND_DATA1);
++	bits = hweight32(d0) + hweight32(d1);
++	state->duty_cycle = state->enabled ?
++		DIV_ROUND_CLOSEST_ULL((u64)bits * state->period, 64) : 0;
++
++	return 0;
++}
++
++static const struct pwm_ops mt6577_pwm_ops = {
++	.apply = mt6577_pwm_apply,
++	.get_state = mt6577_pwm_get_state,
++};
++
++static int mt6577_pwm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pwm_chip *chip;
++	struct mt6577_pwm *priv;
++	int ret;
++
++	chip = devm_pwmchip_alloc(dev, MT6577_PWM_NUM, sizeof(*priv));
++	if (IS_ERR(chip))
++		return PTR_ERR(chip);
++
++	priv = pwmchip_get_drvdata(chip);
++	spin_lock_init(&priv->lock);
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	priv->clk = devm_clk_get(dev, "pwm456");
++	if (IS_ERR(priv->clk))
++		return dev_err_probe(dev, PTR_ERR(priv->clk),
++				     "failed to get pwm456 clock\n");
++
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return ret;
++
++	ret = devm_add_action_or_reset(dev, mt6577_pwm_clk_disable, priv->clk);
++	if (ret)
++		return ret;
++
++	chip->ops = &mt6577_pwm_ops;
++
++	ret = devm_pwmchip_add(dev, chip);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "pwmchip_add failed\n");
++
++	dev_info(dev, "MT6577 PWM registered (%d channels)\n", MT6577_PWM_NUM);
++	return 0;
++}
++
++static const struct of_device_id mt6577_pwm_of_match[] = {
++	{ .compatible = "mediatek,mt6577-pwm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_pwm_of_match);
++
++static struct platform_driver mt6577_pwm_driver = {
++	.probe = mt6577_pwm_probe,
++	.driver = {
++		.name = "mt6577-pwm",
++		.of_match_table = mt6577_pwm_of_match,
++	},
++};
++module_platform_driver(mt6577_pwm_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6577 PWM driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index aae64836f..d23c19926 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -2091,4 +2091,10 @@ config RTC_DRV_SSD202D
+ 	  This driver can also be built as a module, if so, the module
+ 	  will be called "rtc-ssd20xd".
+ 
++config RTC_DRV_MT6577
++	tristate "MediaTek MT6577/MT8317 RTC"
++	help
++	  Say Y here to enable the MediaTek MT6577/MT8317 RTC and system
++	  power-off handler.
++
+ endif # RTC_CLASS
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index f62340ecc..5e83e9197 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -190,4 +190,5 @@ obj-$(CONFIG_RTC_DRV_WM831X)	+= rtc-wm831x.o
+ obj-$(CONFIG_RTC_DRV_WM8350)	+= rtc-wm8350.o
+ obj-$(CONFIG_RTC_DRV_X1205)	+= rtc-x1205.o
+ obj-$(CONFIG_RTC_DRV_XGENE)	+= rtc-xgene.o
++obj-$(CONFIG_RTC_DRV_MT6577)	+= rtc-mt6577.o
+ obj-$(CONFIG_RTC_DRV_ZYNQMP)	+= rtc-zynqmp.o
+diff --git a/drivers/rtc/rtc-mt6577.c b/drivers/rtc/rtc-mt6577.c
+new file mode 100644
+index 000000000..c51938007
+--- /dev/null
++++ b/drivers/rtc/rtc-mt6577.c
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * RTC and system power-off driver for MediaTek MT6577 / MT8317.
++ */
++
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/notifier.h>
++#include <linux/platform_device.h>
++#include <linux/reboot.h>
++#include <linux/rtc.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#define RTC_BBPU		0x00
++#define RTC_TC_SEC		0x14
++#define RTC_TC_MIN		0x18
++#define RTC_TC_HOU		0x1c
++#define RTC_TC_DOM		0x20
++#define RTC_TC_DOW		0x24
++#define RTC_TC_MTH		0x28
++#define RTC_TC_YEA		0x2c
++#define RTC_PDN1		0x58
++#define RTC_PROT		0x68
++#define RTC_WRTGR		0x74
++#define RTC_CON			0x78
++
++#define RTC_BBPU_PWREN		BIT(0)
++#define RTC_BBPU_BBPU		BIT(2)
++#define RTC_BBPU_AUTO		BIT(3)
++#define RTC_BBPU_CBUSY		BIT(6)
++#define RTC_BBPU_KEY		(0x43 << 8)
++
++#define RTC_MIN_YEAR_OFFSET	68 /* HW year 0 == 1968 */
++
++struct mt6577_rtc {
++	void __iomem *base;
++	struct rtc_device *rtc_dev;
++	struct notifier_block reboot_nb;
++	spinlock_t lock;
++};
++
++static void mt6577_rtc_busy_wait(struct mt6577_rtc *priv)
++{
++	u16 val;
++
++	readw_poll_timeout_atomic(priv->base + RTC_BBPU, val,
++				  !(val & RTC_BBPU_CBUSY), 100, 500000);
++}
++
++static void mt6577_rtc_write_trigger(struct mt6577_rtc *priv)
++{
++	writew(1, priv->base + RTC_WRTGR);
++	mt6577_rtc_busy_wait(priv);
++}
++
++static void mt6577_rtc_writeif_unlock(struct mt6577_rtc *priv)
++{
++	writew(0x586a, priv->base + RTC_PROT);
++	mt6577_rtc_write_trigger(priv);
++	writew(0x9136, priv->base + RTC_PROT);
++	mt6577_rtc_write_trigger(priv);
++}
++
++static int mt6577_rtc_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct mt6577_rtc *priv = dev_get_drvdata(dev);
++	unsigned long flags;
++	u16 sec, min, hou, dom, dow, mth, yea;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	do {
++		sec = readw(priv->base + RTC_TC_SEC);
++		min = readw(priv->base + RTC_TC_MIN);
++		hou = readw(priv->base + RTC_TC_HOU);
++		dom = readw(priv->base + RTC_TC_DOM);
++		dow = readw(priv->base + RTC_TC_DOW);
++		mth = readw(priv->base + RTC_TC_MTH);
++		yea = readw(priv->base + RTC_TC_YEA);
++	} while ((sec & 0x3f) != (readw(priv->base + RTC_TC_SEC) & 0x3f));
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	tm->tm_sec = sec & 0x3f;
++	tm->tm_min = min & 0x3f;
++	tm->tm_hour = hou & 0x1f;
++	tm->tm_mday = dom & 0x1f;
++	tm->tm_wday = (dow & 0x07) ? ((dow & 0x07) - 1) : 0;
++	tm->tm_mon = (mth & 0x0f) - 1;
++	tm->tm_year = (yea & 0x7f) + RTC_MIN_YEAR_OFFSET;
++
++	return 0;
++}
++
++static int mt6577_rtc_set_time(struct device *dev, struct rtc_time *tm)
++{
++	struct mt6577_rtc *priv = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	if (tm->tm_year < RTC_MIN_YEAR_OFFSET ||
++	    tm->tm_year > RTC_MIN_YEAR_OFFSET + 127)
++		return -EINVAL;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	mt6577_rtc_writeif_unlock(priv);
++	writew(tm->tm_sec, priv->base + RTC_TC_SEC);
++	writew(tm->tm_min, priv->base + RTC_TC_MIN);
++	writew(tm->tm_hour, priv->base + RTC_TC_HOU);
++	writew(tm->tm_mday, priv->base + RTC_TC_DOM);
++	writew(tm->tm_wday + 1, priv->base + RTC_TC_DOW);
++	writew(tm->tm_mon + 1, priv->base + RTC_TC_MTH);
++	writew(tm->tm_year - RTC_MIN_YEAR_OFFSET, priv->base + RTC_TC_YEA);
++	mt6577_rtc_write_trigger(priv);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return 0;
++}
++
++static const struct rtc_class_ops mt6577_rtc_ops = {
++	.read_time = mt6577_rtc_read_time,
++	.set_time = mt6577_rtc_set_time,
++};
++
++static int mt6577_rtc_power_off(struct sys_off_data *data)
++{
++	struct mt6577_rtc *priv = data->cb_data;
++	unsigned long flags;
++	u16 bbpu;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	mt6577_rtc_writeif_unlock(priv);
++	bbpu = RTC_BBPU_KEY | RTC_BBPU_AUTO | RTC_BBPU_PWREN;
++	writew(bbpu, priv->base + RTC_BBPU);
++	mt6577_rtc_write_trigger(priv);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return NOTIFY_DONE;
++}
++
++static int mt6577_rtc_reboot_notify(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	struct mt6577_rtc *priv = container_of(nb, struct mt6577_rtc,
++					       reboot_nb);
++	unsigned long flags;
++	u16 pdn1;
++
++	if (action == SYS_RESTART && data &&
++	    !strcmp((const char *)data, "recovery")) {
++		spin_lock_irqsave(&priv->lock, flags);
++		mt6577_rtc_writeif_unlock(priv);
++		pdn1 = readw(priv->base + RTC_PDN1);
++		writew((pdn1 & ~0x0030) | 0x0010, priv->base + RTC_PDN1);
++		mt6577_rtc_write_trigger(priv);
++		spin_unlock_irqrestore(&priv->lock, flags);
++		pr_info("mt6577-rtc: marked recovery boot in RTC_PDN1\n");
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int mt6577_rtc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6577_rtc *priv;
++	int ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	spin_lock_init(&priv->lock);
++	platform_set_drvdata(pdev, priv);
++
++	priv->rtc_dev = devm_rtc_allocate_device(dev);
++	if (IS_ERR(priv->rtc_dev))
++		return PTR_ERR(priv->rtc_dev);
++
++	priv->rtc_dev->ops = &mt6577_rtc_ops;
++	priv->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
++	priv->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
++
++	ret = devm_rtc_register_device(priv->rtc_dev);
++	if (ret)
++		return ret;
++
++	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
++					    SYS_OFF_PRIO_DEFAULT,
++					    mt6577_rtc_power_off, priv);
++	if (ret)
++		dev_warn(dev, "failed to register power-off handler: %d\n", ret);
++
++	priv->reboot_nb.notifier_call = mt6577_rtc_reboot_notify;
++	ret = devm_register_reboot_notifier(dev, &priv->reboot_nb);
++	if (ret)
++		dev_warn(dev, "failed to register reboot notifier: %d\n", ret);
++
++	return 0;
++}
++
++static const struct of_device_id mt6577_rtc_of_match[] = {
++	{ .compatible = "mediatek,mt6577-rtc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_rtc_of_match);
++
++static struct platform_driver mt6577_rtc_driver = {
++	.probe = mt6577_rtc_probe,
++	.driver = {
++		.name = "mt6577-rtc",
++		.of_match_table = mt6577_rtc_of_match,
++	},
++};
++module_platform_driver(mt6577_rtc_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6577 RTC and power-off driver");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

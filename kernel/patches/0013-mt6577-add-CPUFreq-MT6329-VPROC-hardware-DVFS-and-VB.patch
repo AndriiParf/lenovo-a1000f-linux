@@ -1,0 +1,478 @@
+From a294e95171ffde5e7bd0480e85ad53179c70fc56 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:08:05 +0200
+Subject: [PATCH 13/14] mt6577: add CPUFreq + MT6329 VPROC hardware DVFS and
+ VBAT cache
+
+
+diff --git a/drivers/cpufreq/Kconfig.arm b/drivers/cpufreq/Kconfig.arm
+index 71f4b612d..18952fb2a 100644
+--- a/drivers/cpufreq/Kconfig.arm
++++ b/drivers/cpufreq/Kconfig.arm
+@@ -270,3 +270,10 @@ config ARM_PXA2xx_CPUFREQ
+ 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
+ 
+ 	  If in doubt, say N.
++
++config ARM_MT6577_CPUFREQ
++	bool "MediaTek MT6577/MT8317 CPUFreq driver"
++	depends on ARCH_MEDIATEK && ARM
++	help
++	  Say Y here to enable dynamic CPU frequency and MT6329 VPROC voltage
++	  scaling (250-1209 MHz) on MediaTek MT6577/MT8317 SoCs.
+diff --git a/drivers/cpufreq/Makefile b/drivers/cpufreq/Makefile
+index 0f184031d..9de95e7bc 100644
+--- a/drivers/cpufreq/Makefile
++++ b/drivers/cpufreq/Makefile
+@@ -82,6 +82,7 @@ obj-$(CONFIG_ARM_ALLWINNER_SUN50I_CPUFREQ_NVMEM) += sun50i-cpufreq-nvmem.o
+ obj-$(CONFIG_ARM_TEGRA20_CPUFREQ)	+= tegra20-cpufreq.o
+ obj-$(CONFIG_ARM_TEGRA124_CPUFREQ)	+= tegra124-cpufreq.o
+ obj-$(CONFIG_ARM_TEGRA186_CPUFREQ)	+= tegra186-cpufreq.o
++obj-$(CONFIG_ARM_MT6577_CPUFREQ)	+= mt6577-cpufreq.o
+ obj-$(CONFIG_ARM_TEGRA194_CPUFREQ)	+= tegra194-cpufreq.o
+ obj-$(CONFIG_ARM_TI_CPUFREQ)		+= ti-cpufreq.o
+ obj-$(CONFIG_ARM_VEXPRESS_SPC_CPUFREQ)	+= vexpress-spc-cpufreq.o
+diff --git a/drivers/cpufreq/mt6577-cpufreq.c b/drivers/cpufreq/mt6577-cpufreq.c
+new file mode 100644
+index 000000000..f89322d75
+--- /dev/null
++++ b/drivers/cpufreq/mt6577-cpufreq.c
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * CPUFreq + MT6329 VPROC hardware DVFS driver for MediaTek MT6577 / MT8317.
++ */
++
++#include <linux/bitops.h>
++#include <linux/cpufreq.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#define MT6577_INFRACFG_PHYS	0xc0001000
++#define TOP_CKMUXSEL		0x00
++#define TOP_CKDIV1		0x08
++
++#define MT6577_SC_DVFS_PHYS	0xc0006610
++#define MT6577_ARMPLL_PHYS	0xc0007100
++#define MT6577_HW_RESV_PHYS	0xc1019100
++
++#define PMIC_SETTLE_US		70
++
++extern bool mt6329_vproc_dvfs_ready(void);
++
++struct mt6577_opp {
++	unsigned int freq_khz;
++	u8 div1;
++	u16 pll_con0;
++	u8 dvs_sel;
++};
++
++static const struct mt6577_opp mt6577_opps_1200[] = {
++	{  250250, 0x0b, 0x4ca0, 0x01 },
++	{  500500, 0x0a, 0x4ca0, 0x02 },
++	{  667333, 0x1a, 0x4ca0, 0x03 },
++	{  750750, 0x09, 0x4ca0, 0x03 },
++	{  834166, 0x19, 0x4ca0, 0x03 },
++	{ 1001000, 0x00, 0x4ca0, 0x03 },
++	{ 1209000, 0x00, 0x5ca0, 0x00 },
++};
++
++static const struct mt6577_opp mt6577_opps_1000[] = {
++	{  250250, 0x0b, 0x4ca0, 0x01 },
++	{  500500, 0x0a, 0x4ca0, 0x02 },
++	{  667333, 0x1a, 0x4ca0, 0x03 },
++	{  750750, 0x09, 0x4ca0, 0x03 },
++	{  834166, 0x19, 0x4ca0, 0x03 },
++	{ 1001000, 0x00, 0x4ca0, 0x03 },
++};
++
++struct mt6577_cpufreq_ctx {
++	void __iomem *infracfg;
++	void __iomem *sc_dvfs;
++	void __iomem *armpll;
++	const struct mt6577_opp *opps;
++	unsigned int num_opps;
++	struct cpufreq_frequency_table *freq_table;
++	unsigned int cur_freq_khz;
++	spinlock_t lock;
++};
++
++static struct mt6577_cpufreq_ctx mt6577_cf;
++
++static unsigned int mt6577_detect_freq(void)
++{
++	u32 pll = readl(mt6577_cf.armpll) & 0xffff;
++	u32 div = readl(mt6577_cf.infracfg + TOP_CKDIV1) & 0x1f;
++	unsigned int i;
++
++	for (i = 0; i < mt6577_cf.num_opps; i++) {
++		if (mt6577_cf.opps[i].pll_con0 == pll &&
++		    mt6577_cf.opps[i].div1 == div)
++			return mt6577_cf.opps[i].freq_khz;
++	}
++	return (pll == 0x5ca0) ? 1209000 : 1001000;
++}
++
++static unsigned int mt6577_cpufreq_get(unsigned int cpu)
++{
++	return READ_ONCE(mt6577_cf.cur_freq_khz);
++}
++
++static int mt6577_cpufreq_target_index(struct cpufreq_policy *policy,
++				       unsigned int index)
++{
++	const struct mt6577_opp *target = &mt6577_cf.opps[index];
++	unsigned int old_freq;
++	unsigned long flags;
++	u32 cur_pll, mux, dvfs;
++	bool dvfs_ready = mt6329_vproc_dvfs_ready();
++
++	spin_lock_irqsave(&mt6577_cf.lock, flags);
++
++	old_freq = mt6577_cf.cur_freq_khz;
++	if (old_freq == target->freq_khz) {
++		spin_unlock_irqrestore(&mt6577_cf.lock, flags);
++		return 0;
++	}
++
++	/* Raise VPROC before raising clock frequency */
++	if (target->freq_khz > old_freq && dvfs_ready) {
++		dvfs = readl(mt6577_cf.sc_dvfs);
++		dvfs = (dvfs & ~0x3U) | target->dvs_sel;
++		writel(dvfs, mt6577_cf.sc_dvfs);
++		mb();
++		udelay(PMIC_SETTLE_US);
++	}
++
++	cur_pll = readl(mt6577_cf.armpll) & 0xffff;
++	if (target->pll_con0 != cur_pll) {
++		mux = readl(mt6577_cf.infracfg + TOP_CKMUXSEL);
++		writel(mux & 0x0ff3U, mt6577_cf.infracfg + TOP_CKMUXSEL);
++		mb();
++
++		writel(target->pll_con0, mt6577_cf.armpll);
++		mb();
++		udelay(PMIC_SETTLE_US);
++
++		writel((mux & 0x0ff3U) | 0x0008U,
++		       mt6577_cf.infracfg + TOP_CKMUXSEL);
++		mb();
++	}
++
++	writel(target->div1, mt6577_cf.infracfg + TOP_CKDIV1);
++	mb();
++
++	/* Lower VPROC only after clock frequency has dropped */
++	if (target->freq_khz < old_freq && dvfs_ready) {
++		dvfs = readl(mt6577_cf.sc_dvfs);
++		dvfs = (dvfs & ~0x3U) | target->dvs_sel;
++		writel(dvfs, mt6577_cf.sc_dvfs);
++		mb();
++	}
++
++	WRITE_ONCE(mt6577_cf.cur_freq_khz, target->freq_khz);
++
++	spin_unlock_irqrestore(&mt6577_cf.lock, flags);
++	return 0;
++}
++
++static int mt6577_cpufreq_init(struct cpufreq_policy *policy)
++{
++	cpumask_setall(policy->cpus);
++	policy->cpuinfo.transition_latency = 100000;
++	policy->freq_table = mt6577_cf.freq_table;
++	return 0;
++}
++
++static struct cpufreq_driver mt6577_cpufreq_driver = {
++	.name = "mt6577-cpufreq",
++	.flags = CPUFREQ_NEED_INITIAL_FREQ_CHECK,
++	.verify = cpufreq_generic_frequency_table_verify,
++	.target_index = mt6577_cpufreq_target_index,
++	.get = mt6577_cpufreq_get,
++	.init = mt6577_cpufreq_init,
++};
++
++static int __init mt6577_cpufreq_driver_init(void)
++{
++	void __iomem *hw_resv_reg;
++	u32 hw_resv;
++	bool is_1200;
++	unsigned int i;
++	int ret;
++
++	if (!of_machine_is_compatible("mediatek,mt6577"))
++		return 0;
++
++	spin_lock_init(&mt6577_cf.lock);
++
++	hw_resv_reg = ioremap(MT6577_HW_RESV_PHYS, 0x10);
++	if (!hw_resv_reg)
++		return -ENOMEM;
++	hw_resv = readl(hw_resv_reg);
++	iounmap(hw_resv_reg);
++
++	is_1200 = ((hw_resv & BIT(23)) && !(hw_resv & BIT(20))) ||
++		  ((hw_resv & BIT(12)) && (hw_resv & BIT(17)) &&
++		   !(hw_resv & BIT(16)));
++
++	if (is_1200) {
++		mt6577_cf.opps = mt6577_opps_1200;
++		mt6577_cf.num_opps = ARRAY_SIZE(mt6577_opps_1200);
++	} else {
++		mt6577_cf.opps = mt6577_opps_1000;
++		mt6577_cf.num_opps = ARRAY_SIZE(mt6577_opps_1000);
++	}
++
++	mt6577_cf.infracfg = ioremap(MT6577_INFRACFG_PHYS, 0x20);
++	mt6577_cf.sc_dvfs = ioremap(MT6577_SC_DVFS_PHYS, 0x10);
++	mt6577_cf.armpll = ioremap(MT6577_ARMPLL_PHYS, 0x10);
++	if (!mt6577_cf.infracfg || !mt6577_cf.sc_dvfs || !mt6577_cf.armpll) {
++		ret = -ENOMEM;
++		goto err_unmap;
++	}
++
++	mt6577_cf.freq_table = kcalloc(mt6577_cf.num_opps + 1,
++				       sizeof(*mt6577_cf.freq_table),
++				       GFP_KERNEL);
++	if (!mt6577_cf.freq_table) {
++		ret = -ENOMEM;
++		goto err_unmap;
++	}
++
++	for (i = 0; i < mt6577_cf.num_opps; i++) {
++		mt6577_cf.freq_table[i].driver_data = i;
++		mt6577_cf.freq_table[i].frequency = mt6577_cf.opps[i].freq_khz;
++	}
++	mt6577_cf.freq_table[mt6577_cf.num_opps].frequency = CPUFREQ_TABLE_END;
++
++	mt6577_cf.cur_freq_khz = mt6577_detect_freq();
++
++	pr_info("mt6577-cpufreq: HW_RESV=0x%08x bin=%s start=%u kHz dvfs_ready=%d\n",
++		hw_resv, is_1200 ? "1.2GHz" : "1.0GHz",
++		mt6577_cf.cur_freq_khz, mt6329_vproc_dvfs_ready());
++
++	ret = cpufreq_register_driver(&mt6577_cpufreq_driver);
++	if (ret) {
++		pr_err("mt6577-cpufreq: register failed: %d\n", ret);
++		kfree(mt6577_cf.freq_table);
++		goto err_unmap;
++	}
++
++	return 0;
++
++err_unmap:
++	if (mt6577_cf.infracfg)
++		iounmap(mt6577_cf.infracfg);
++	if (mt6577_cf.sc_dvfs)
++		iounmap(mt6577_cf.sc_dvfs);
++	if (mt6577_cf.armpll)
++		iounmap(mt6577_cf.armpll);
++	return ret;
++}
++late_initcall(mt6577_cpufreq_driver_init);
+diff --git a/drivers/power/supply/mt6329-power.c b/drivers/power/supply/mt6329-power.c
+index 0a897c8c7..e72179330 100644
+--- a/drivers/power/supply/mt6329-power.c
++++ b/drivers/power/supply/mt6329-power.c
+@@ -8,6 +8,8 @@
+ #include <linux/i2c.h>
+ #include <linux/input.h>
+ #include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -44,6 +46,26 @@
+ #define MT6329_REG_LDO_VMCH_CON1	0xab
+ #define MT6329_REG_LDO_VGP_CON1		0xaf
+ 
++#define MT6329_REG_VPROC_CON6		0x45
++#define MT6329_REG_VPROC_CON8		0x47
++#define MT6329_REG_VPROC_CON9		0x48
++#define MT6329_REG_VPROC_CONA		0x49
++#define MT6329_REG_VPROC_CONB		0x4a
++#define MT6329_REG_VPROC_CONC		0x4b
++#define MT6329_REG_BUCK_CK_CON		0x4f
++
++#define MT6577_HW_RESV_PHYS		0xc1019100
++#define MT6577_SC_AP_DVFS_PHYS		0xc0006610
++#define MT6577_ARMPLL_CON0_PHYS		0xc0007100
++
++static bool mt6329_dvfs_ready;
++
++bool mt6329_vproc_dvfs_ready(void)
++{
++	return READ_ONCE(mt6329_dvfs_ready);
++}
++EXPORT_SYMBOL_GPL(mt6329_vproc_dvfs_ready);
++
+ #define MT6329_REG_AUXADC_CON1		0xdb
+ #define MT6329_AUXADC_CH0_RDY		BIT(7)
+ #define MT6329_REG_AUXADC_CON12		0xe6
+@@ -58,6 +80,9 @@ struct mt6329_power {
+ 	struct power_supply *bat_psy;
+ 	struct power_supply *usb_psy;
+ 	struct mutex adc_lock;
++	int cached_vbat_mv;
++	unsigned long vbat_jiffies;
++	bool vbat_valid;
+ };
+ 
+ static const struct regmap_config mt6329_regmap_cfg = {
+@@ -148,6 +173,12 @@ static int mt6329_read_vbat_mv(struct mt6329_power *priv)
+ 
+ 	mutex_lock(&priv->adc_lock);
+ 
++	if (priv->vbat_valid &&
++	    time_before(jiffies, priv->vbat_jiffies + 3 * HZ)) {
++		ret = priv->cached_vbat_mv;
++		goto out;
++	}
++
+ 	ret = regmap_update_bits(priv->regmap, MT6329_REG_AUXADC_CON15,
+ 				 0xf0, 0x10);
+ 	if (ret)
+@@ -186,11 +217,125 @@ static int mt6329_read_vbat_mv(struct mt6329_power *priv)
+ 	}
+ 
+ 	ret = ((sum / 4) * 4 * 1200) / 1024;
++	priv->cached_vbat_mv = ret;
++	priv->vbat_jiffies = jiffies;
++	priv->vbat_valid = true;
+ out:
+ 	mutex_unlock(&priv->adc_lock);
+ 	return ret;
+ }
+ 
++static unsigned int mt6329_cpu_max_volt(u32 hw_resv)
++{
++	unsigned int volt, index, volt_bias;
++
++	if ((hw_resv & BIT(23)) && !(hw_resv & BIT(20)))
++		return 0x19;
++
++	if (hw_resv & BIT(21))
++		volt_bias = 2;
++	else if (hw_resv & BIT(22))
++		volt_bias = 1;
++	else
++		volt_bias = 0;
++
++	index = (hw_resv & 0xe000) >> 13;
++	switch (index) {
++	case 0: volt = 0x17 + volt_bias; break;
++	case 1: volt = 0x16 + volt_bias; break;
++	case 2: volt = 0x15 + volt_bias; break;
++	case 3: volt = 0x14 + volt_bias; break;
++	case 4: volt = 0x13 + volt_bias; break;
++	case 5: volt = 0x18 + volt_bias; break;
++	case 6:
++	case 7: volt = 0x19 + volt_bias; break;
++	default: volt = 0x13 + volt_bias; break;
++	}
++	return volt;
++}
++
++static void mt6329_low_power_init(struct mt6329_power *priv)
++{
++	void __iomem *hw_resv_reg, *sc_dvfs_reg, *armpll_reg;
++	u32 hw_resv, armpll, dvfs;
++	unsigned int max_volt;
++	bool is_1200;
++
++	hw_resv_reg = ioremap(MT6577_HW_RESV_PHYS, 4);
++	sc_dvfs_reg = ioremap(MT6577_SC_AP_DVFS_PHYS, 4);
++	armpll_reg = ioremap(MT6577_ARMPLL_CON0_PHYS, 4);
++	if (!hw_resv_reg || !sc_dvfs_reg || !armpll_reg) {
++		dev_warn(priv->dev, "skipping VPROC DVFS init (ioremap failed)\n");
++		goto out_unmap;
++	}
++
++	hw_resv = readl(hw_resv_reg);
++	armpll = readl(armpll_reg) & 0xffff;
++	max_volt = mt6329_cpu_max_volt(hw_resv);
++	is_1200 = ((hw_resv & BIT(23)) && !(hw_resv & BIT(20))) ||
++		  ((hw_resv & BIT(12)) && (hw_resv & BIT(17)) &&
++		   !(hw_resv & BIT(16)));
++
++	/* Sleep mode VPROC = 0.900V */
++	regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CON6, 0x1f, 0x08);
++
++	/*
++	 * Brownout-safe slot programming: write max_volt into the top-speed
++	 * slot and point SC_AP_DVFS_CON there before lowering other slots.
++	 */
++	if (is_1200) {
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CON8, 0x1f, max_volt);
++		if (armpll == 0x5ca0) {
++			dvfs = readl(sc_dvfs_reg);
++			writel((dvfs & ~0x3U) | 0x00, sc_dvfs_reg);
++			mb();
++			udelay(70);
++		}
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CON9, 0x1f, 0x0f);
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CONA, 0x1f, 0x13);
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CONB, 0x1f, 0x17);
++	} else {
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CONB, 0x1f, max_volt);
++		dvfs = readl(sc_dvfs_reg);
++		writel((dvfs & ~0x3U) | 0x03, sc_dvfs_reg);
++		mb();
++		udelay(70);
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CON8, 0x1f, 0x08);
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CON9, 0x1f, 0x0f);
++		regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CONA, 0x1f, 0x13);
++	}
++
++	/* Hardware control of VPROC by SRCLKEN and SC_AP_DVFS_CON[1:0] */
++	regmap_update_bits(priv->regmap, MT6329_REG_VPROC_CONC, 0x03, 0x03);
++
++	/* Safe PMIC low-power / LDO LP_SEL defaults from vendor mt_pm_init.c */
++	regmap_update_bits(priv->regmap, 0x8b, 0x1f, 0x08);
++	regmap_update_bits(priv->regmap, 0x8c, 0x1f, 0x10);
++	regmap_update_bits(priv->regmap, 0x8f, BIT(4), BIT(4));
++	regmap_update_bits(priv->regmap, 0x90, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0x85, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0x89, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0xa9, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0xad, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0xc6, BIT(0), BIT(0));
++	regmap_update_bits(priv->regmap, 0xc1, BIT(1), BIT(1));
++	regmap_update_bits(priv->regmap, MT6329_REG_BUCK_CK_CON,
++			   BIT(6) | BIT(7), BIT(6) | BIT(7));
++
++	WRITE_ONCE(mt6329_dvfs_ready, true);
++	dev_info(priv->dev,
++		 "MT6329 VPROC DVFS ready (bin=%s max_volt=0x%02x sc_dvfs=0x%08x)\n",
++		 is_1200 ? "1.2GHz" : "1.0GHz", max_volt, readl(sc_dvfs_reg));
++
++out_unmap:
++	if (hw_resv_reg)
++		iounmap(hw_resv_reg);
++	if (sc_dvfs_reg)
++		iounmap(sc_dvfs_reg);
++	if (armpll_reg)
++		iounmap(armpll_reg);
++}
++
+ static int mt6329_vbat_to_cap(int mv)
+ {
+ 	static const struct {
+@@ -393,6 +538,8 @@ static int mt6329_power_probe(struct i2c_client *client)
+ 	dev_info(dev, "MT6329 PMIC detected (CID0=0x%02x CID1=0x%02x)\n",
+ 		 cid0, cid1);
+ 
++	mt6329_low_power_init(priv);
++
+ 	/* Enable hardware 8s long-press PWRKEY reset in Bank 1 (0x61) */
+ 	{
+ 		struct i2c_client *bank1;
+-- 
+2.98.0
+

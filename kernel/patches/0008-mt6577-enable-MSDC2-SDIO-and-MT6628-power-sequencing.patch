@@ -1,0 +1,128 @@
+From fde073eb1feb6041abd0c0faa7feb6219d7eab3c Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:26:30 +0200
+Subject: [PATCH 08/14] mt6577: enable MSDC2 SDIO and MT6628 power sequencing
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index 4ef09f1c5..9e7232201 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -245,6 +245,17 @@ mmc1: mmc@c1230000 {
+ 		status = "disabled";
+ 	};
+ 
++	mmc2: mmc@c1250000 {
++		compatible = "mediatek,mt6577-mmc";
++		reg = <0xc1250000 0x108>;
++		interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_MSDC2>,
++			 <&pericfg CLK_PERI_MSDC2>,
++			 <&pericfg CLK_PERI_MSDC2>;
++		clock-names = "source", "hclk", "source_cg";
++		status = "disabled";
++	};
++
+ 	i2c0: i2c@c1012000 {
+ 		compatible = "mediatek,mt6577-i2c";
+ 		reg = <0xc1012000 0x1000>;
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 242cbff19..454f75ba1 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -56,6 +56,23 @@ vqmmc_1v8: regulator-vqmmc {
+ 		regulator-always-on;
+ 	};
+ 
++	mt6628_pmu_en: regulator-mt6628-pmu {
++		compatible = "regulator-fixed";
++		regulator-name = "mt6628-pmu-en";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&pio 90 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <30000>;
++	};
++
++	mt6628_pwrseq: mt6628-pwrseq {
++		compatible = "mmc-pwrseq-simple";
++		reset-gpios = <&pio 59 GPIO_ACTIVE_LOW>;
++		post-power-on-delay-ms = <50>;
++		power-off-delay-us = <10000>;
++	};
++
+ 	backlight: backlight {
+ 		compatible = "pwm-backlight";
+ 		pwms = <&pwm 4 4000000 0>;
+@@ -117,6 +134,20 @@ &mmc1 {
+ 	vqmmc-supply = <&mt6329_vgp>;
+ };
+ 
++&mmc2 {
++	status = "okay";
++	bus-width = <4>;
++	max-frequency = <50000000>;
++	cap-sd-highspeed;
++	cap-sdio-irq;
++	keep-power-in-suspend;
++	non-removable;
++	no-sd;
++	no-mmc;
++	vmmc-supply = <&mt6628_pmu_en>;
++	mmc-pwrseq = <&mt6628_pwrseq>;
++};
++
+ &pwm {
+ 	status = "okay";
+ };
+diff --git a/drivers/clk/mediatek/clk-mt6577.c b/drivers/clk/mediatek/clk-mt6577.c
+index 8605ce2e3..629d2a85f 100644
+--- a/drivers/clk/mediatek/clk-mt6577.c
++++ b/drivers/clk/mediatek/clk-mt6577.c
+@@ -303,6 +303,13 @@ static int mt6577_pericfg_probe(struct platform_device *pdev)
+ 		 readl(base + PERI_GLOBALCON_PDN0),
+ 		 readl(base + PERI_GLOBALCON_PDN1),
+ 		 readl(base + 0x0c));
++	{
++		u32 msdc_sel = readl(base + 0x0c);
++
++		msdc_sel = (msdc_sel & ~0x78U) | BIT(3) | BIT(5);
++		writel(msdc_sel, base + 0x0c);
++		dev_info(dev, "PERICFG updated MSDC_SEL=0x%08x\n", readl(base + 0x0c));
++	}
+ 
+ 	clk_hw_register_fixed_rate(dev, "peri_26m", NULL, 0, 26000000UL);
+ 	clk_hw_register_fixed_rate(dev, "peri_i2c_src", NULL, 0, 16250000UL);
+diff --git a/drivers/rtc/rtc-mt6577.c b/drivers/rtc/rtc-mt6577.c
+index c51938007..fec69cfff 100644
+--- a/drivers/rtc/rtc-mt6577.c
++++ b/drivers/rtc/rtc-mt6577.c
+@@ -32,6 +32,7 @@
+ #define RTC_BBPU_AUTO		BIT(3)
+ #define RTC_BBPU_CBUSY		BIT(6)
+ #define RTC_BBPU_KEY		(0x43 << 8)
++#define RTC_CON_F32KOB		BIT(5)
+ 
+ #define RTC_MIN_YEAR_OFFSET	68 /* HW year 0 == 1968 */
+ 
+@@ -175,6 +176,17 @@ static int mt6577_rtc_probe(struct platform_device *pdev)
+ 		return PTR_ERR(priv->base);
+ 
+ 	spin_lock_init(&priv->lock);
++	if (readw(priv->base + RTC_CON) & RTC_CON_F32KOB) {
++		unsigned long flags;
++		u16 con;
++
++		spin_lock_irqsave(&priv->lock, flags);
++		mt6577_rtc_writeif_unlock(priv);
++		con = readw(priv->base + RTC_CON) & ~RTC_CON_F32KOB;
++		writew(con, priv->base + RTC_CON);
++		mt6577_rtc_write_trigger(priv);
++		spin_unlock_irqrestore(&priv->lock, flags);
++	}
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	priv->rtc_dev = devm_rtc_allocate_device(dev);
+-- 
+2.98.0
+

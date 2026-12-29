@@ -1,0 +1,38 @@
+From 6f7399a0bf00a7bc27971361db7b25d01c6130fe Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:56:14 +0200
+Subject: [PATCH 06/14] mt6577: enable TWD local timers and calibrate GT928
+ touch axes
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index fb9e911b6..efc4de956 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -111,9 +111,9 @@ uart_clk: oscillator_uart {
+ 	twd: timer@c000a600 {
+ 		compatible = "arm,cortex-a9-twd-timer";
+ 		reg = <0xc000a600 0x20>;
++		interrupt-parent = <&gic>;
+ 		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) |
+ 					  IRQ_TYPE_LEVEL_HIGH)>;
+-		clocks = <&system_clk>;
+ 	};
+ 
+ 	timer: timer@c1002000 {
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 01c75b5d8..07db31a2a 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -139,6 +139,8 @@ touchscreen@14 {
+ 		reg = <0x14>;
+ 		interrupt-parent = <&eint>;
+ 		interrupts = <6 IRQ_TYPE_EDGE_FALLING>;
++		touchscreen-inverted-y;
++		touchscreen-swapped-x-y;
+ 	};
+ 
+ 	accelerometer@f {
+-- 
+2.98.0
+

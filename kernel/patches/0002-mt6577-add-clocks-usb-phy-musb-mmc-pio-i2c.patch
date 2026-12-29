@@ -1,0 +1,1835 @@
+From f7b6bbb734edc50c6bb374410b6dda6835451825 Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:37:19 +0200
+Subject: [PATCH 02/14] mt6577: add clocks, usb phy/musb, mmc, pio i2c
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+new file mode 100644
+index 000000000..5680dba49
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Author: Boris Lysov <arzamas-16@mail.ee>
++ * Ported to Linux 6.12 for Lenovo IdeaTab A1000-F (MT8317 / MT6577).
++ */
++
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/clock/mt6577-clk.h>
++
++/ {
++	compatible = "mediatek,mt6577";
++	#address-cells = <1>;
++	#size-cells = <1>;
++	interrupt-parent = <&sysirq>;
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		enable-method = "mediatek,mt6577-smp";
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a9";
++			reg = <0>;
++		};
++
++		cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a9";
++			reg = <1>;
++		};
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		resmem0: memory@c5000000 {
++			reg = <0xc5000000 0xaffffff>;
++			no-map;
++		};
++
++		resmem1: memory@e0000000 {
++			reg = <0xe0000000 0xfffffff>;
++			no-map;
++		};
++
++		resmem2: memory@f0010000 {
++			reg = <0xf0010000 0xffdffff>;
++			no-map;
++		};
++	};
++
++	pmu {
++		compatible = "arm,cortex-a9-pmu";
++		interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 104 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-affinity = <&{/cpus/cpu@0}>,
++				     <&{/cpus/cpu@1}>;
++	};
++
++	scu: snoop-control-unit@c000a000 {
++		compatible = "arm,cortex-a9-scu";
++		reg = <0xc000a000 0x100>;
++	};
++
++	pl310: cache-controller@c000e000 {
++		compatible = "arm,pl310-cache";
++		reg = <0xc000e000 0x1000>;
++		interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
++		arm,data-latency = <3 0 2>;
++		arm,io-coherent;
++		cache-unified;
++		cache-level = <2>;
++	};
++
++	infracfg: infracfg@c0001030 {
++		compatible = "mediatek,mt6577-infracfg";
++		reg = <0xc0001030 0xed8>;
++	};
++
++	mcusys: mcusys@c0009000 {
++		compatible = "mediatek,mt6577-mcusys";
++		reg = <0xc0009000 0xB0>;
++	};
++
++	clocks {
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		system_clk: oscillator_sys {
++			compatible = "fixed-clock";
++			clock-frequency = <13000000>;
++			#clock-cells = <0>;
++		};
++
++		rtc_clk: oscillator_rtc {
++			compatible = "fixed-clock";
++			clock-frequency = <32768>;
++			#clock-cells = <0>;
++		};
++
++		uart_clk: oscillator_uart {
++			compatible = "fixed-clock";
++			clock-frequency = <41708250>;
++			#clock-cells = <0>;
++		};
++	};
++
++	twd: timer@c000a600 {
++		compatible = "arm,cortex-a9-twd-timer";
++		reg = <0xc000a600 0x20>;
++		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) |
++					  IRQ_TYPE_LEVEL_HIGH)>;
++		clocks = <&system_clk>;
++	};
++
++	timer: timer@c1002000 {
++		compatible = "mediatek,mt6577-timer";
++		reg = <0xc1002000 0x80>;
++		interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&system_clk>, <&rtc_clk>;
++		clock-names = "system-clk", "rtc-clk";
++	};
++
++	sysirq: interrupt-controller@c0009050 {
++		compatible = "mediatek,mt6577-sysirq";
++		interrupt-controller;
++		#interrupt-cells = <3>;
++		interrupt-parent = <&gic>;
++		reg = <0xc0009050 0x10>;
++	};
++
++	gic: interrupt-controller@c000b000 {
++		compatible = "arm,cortex-a9-gic";
++		interrupt-controller;
++		#interrupt-cells = <3>;
++		interrupt-parent = <&gic>;
++		reg = <0xc000b000 0x1000>,
++		      <0xc000a100 0x2000>;
++	};
++
++	wdt: watchdog@c0000000 {
++		compatible = "mediatek,mt6577-wdt";
++		reg = <0xc0000000 0x20>;
++		timeout-sec = <15>;
++	};
++
++	rng: rng@c101b000 {
++		compatible = "mediatek,mt7623-rng";
++		reg = <0xc101b000 0x1000>;
++		clocks = <&rtc_clk>;
++		clock-names = "rng";
++		status = "okay";
++	};
++
++	uart0: serial@c1009000 {
++		compatible = "mediatek,mt6577-uart";
++		reg = <0xc1009000 0x400>;
++		interrupts = <GIC_SPI 51 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&uart_clk>;
++		status = "disabled";
++	};
++
++	uart1: serial@c100a000 {
++		compatible = "mediatek,mt6577-uart";
++		reg = <0xc100a000 0x400>;
++		interrupts = <GIC_SPI 52 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&uart_clk>;
++		status = "disabled";
++	};
++
++	uart2: serial@c100b000 {
++		compatible = "mediatek,mt6577-uart";
++		reg = <0xc100b000 0x400>;
++		interrupts = <GIC_SPI 53 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&uart_clk>;
++		status = "disabled";
++	};
++
++	uart3: serial@c100c000 {
++		compatible = "mediatek,mt6577-uart";
++		reg = <0xc100c000 0x400>;
++		interrupts = <GIC_SPI 54 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&uart_clk>;
++		status = "disabled";
++	};
++
++	apmixed: clock-controller@c0007000 {
++		compatible = "mediatek,mt6577-apmixedsys";
++		reg = <0xc0007000 0x300>;
++		#clock-cells = <1>;
++	};
++
++	pericfg: clock-controller@c1000000 {
++		compatible = "mediatek,mt6577-pericfg";
++		reg = <0xc1000000 0x100>;
++		#clock-cells = <1>;
++	};
++
++	usbphy: usb-phy@c1260800 {
++		compatible = "mediatek,mt6577-usbphy";
++		reg = <0xc1260800 0x800>;
++		clocks = <&pericfg CLK_PERI_USB1>;
++		clock-names = "ref";
++		#phy-cells = <0>;
++		status = "disabled";
++	};
++
++	usb0: usb@c1210000 {
++		compatible = "mediatek,mt6577-musb";
++		reg = <0xc1210000 0x1000>;
++		interrupts = <GIC_SPI 8 IRQ_TYPE_LEVEL_LOW>;
++		interrupt-names = "mc";
++		clocks = <&pericfg CLK_PERI_USB1>,
++			 <&apmixed CLK_APMIXED_MAINPLL>,
++			 <&apmixed CLK_APMIXED_UPLL>;
++		clock-names = "main", "mcu", "univpll";
++		phys = <&usbphy>;
++		phy-names = "usb2-phy";
++		dr_mode = "peripheral";
++		status = "disabled";
++	};
++
++	mmc0: mmc@c1220000 {
++		compatible = "mediatek,mt6577-mmc";
++		reg = <0xc1220000 0x108>;
++		interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_MSDC0>,
++			 <&pericfg CLK_PERI_MSDC0>,
++			 <&pericfg CLK_PERI_MSDC0>;
++		clock-names = "source", "hclk", "source_cg";
++		status = "disabled";
++	};
++
++	mmc1: mmc@c1230000 {
++		compatible = "mediatek,mt6577-mmc";
++		reg = <0xc1230000 0x108>;
++		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_MSDC1>,
++			 <&pericfg CLK_PERI_MSDC1>,
++			 <&pericfg CLK_PERI_MSDC1>;
++		clock-names = "source", "hclk", "source_cg";
++		status = "disabled";
++	};
++
++	i2c0: i2c@c1012000 {
++		compatible = "mediatek,mt6577-i2c";
++		reg = <0xc1012000 0x1000>;
++		interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_I2C0>;
++		clock-frequency = <100000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++	};
++
++	i2c1: i2c@c1013000 {
++		compatible = "mediatek,mt6577-i2c";
++		reg = <0xc1013000 0x1000>;
++		interrupts = <GIC_SPI 50 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_I2C1>;
++		clock-frequency = <100000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++	};
++
++	i2c2: i2c@c1014000 {
++		compatible = "mediatek,mt6577-i2c";
++		reg = <0xc1014000 0x1000>;
++		interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
++		clocks = <&pericfg CLK_PERI_I2C_DUAL>;
++		clock-frequency = <100000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++	};
++};
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+new file mode 100644
+index 000000000..59ffcdb25
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Lenovo IdeaTab A1000-F (MediaTek MT8317 / MT6577)
++ */
++
++/dts-v1/;
++#include "mt6577.dtsi"
++
++/ {
++	model = "Lenovo IdeaTab A1000-F";
++	compatible = "lenovo,a1000f", "mediatek,mt8317", "mediatek,mt6577";
++
++	chosen {
++		bootargs = "console=tty0 console=ttyS0,921600 loglevel=8 ignore_loglevel clk_ignore_unused fbcon=font:VGA8x16";
++	};
++
++	memory@a00000 {
++		device_type = "memory";
++		reg = <0x00a00000 0x3f600000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		display_mem: memory@3f000000 {
++			reg = <0x3f000000 0x01000000>;
++			no-map;
++		};
++
++		ramoops@3ee00000 {
++			compatible = "ramoops";
++			reg = <0x3ee00000 0x00100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			ftrace-size = <0x0>;
++			pmsg-size = <0x20000>;
++		};
++	};
++	vmmc_3v3: regulator-vmmc {
++		compatible = "regulator-fixed";
++		regulator-name = "vmmc-3v3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	vqmmc_1v8: regulator-vqmmc {
++		compatible = "regulator-fixed";
++		regulator-name = "vqmmc-1v8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++	};
++};
++
++/* Lenovo IdeaTab A1000 uses 65 MHz UART clock */
++&uart_clk {
++	clock-frequency = <65000000>;
++};
++
++&uart0 {
++	status = "okay";
++};
++
++&uart1 {
++	status = "okay";
++};
++
++&uart2 {
++	status = "okay";
++};
++
++&uart3 {
++	status = "okay";
++};
++
++&usbphy {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++};
++
++&mmc0 {
++	status = "okay";
++	bus-width = <8>;
++	max-frequency = <50000000>;
++	cap-mmc-highspeed;
++	non-removable;
++	no-sdio;
++	no-sd;
++	vmmc-supply = <&vmmc_3v3>;
++};
++
++&i2c0 {
++	status = "okay";
++};
++
++&i2c1 {
++	status = "okay";
++};
++
++&i2c2 {
++	status = "okay";
++};
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 486401e1f..df9bb8061 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -124,6 +124,14 @@ config COMMON_CLK_MT2712_VENCSYS
+ 	help
+ 	  This driver supports MediaTek MT2712 vencsys clocks.
+ 
++config COMMON_CLK_MT6577
++	bool "Clock driver for MediaTek MT6577"
++	depends on (ARCH_MEDIATEK && ARM) || COMPILE_TEST
++	default MACH_MT6577
++	help
++	  This driver supports MediaTek MT6577/MT8317 APMIXEDSYS PLLs and
++	  PERICFG peripheral clock gates.
++
+ config COMMON_CLK_MT6765
+        bool "Clock driver for MediaTek MT6765"
+        depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index eeccfa039..29f9f0f11 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.o clk-cpumux.o reset.o clk-mux.o
+ obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
+ 
++obj-$(CONFIG_COMMON_CLK_MT6577) += clk-mt6577.o
+ obj-$(CONFIG_COMMON_CLK_MT6765) += clk-mt6765.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_AUDIOSYS) += clk-mt6765-audio.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
+diff --git a/drivers/clk/mediatek/clk-mt6577.c b/drivers/clk/mediatek/clk-mt6577.c
+new file mode 100644
+index 000000000..1367bde7c
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6577.c
+@@ -0,0 +1,332 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal clock controller driver for MediaTek MT6577 / MT8317.
++ *
++ * APMIXEDSYS PLLs use CON0 bit 0:
++ *  - ARMPLL, MAINPLL, UPLL: active-low (0 = ON, 1 = OFF)
++ *  - WPLL: active-high (1 = ON, 0 = OFF)
++ *
++ * PERICFG gates use direct read-modify-write on PERI_GLOBALCON_PDN0 (+0x10)
++ * and PERI_GLOBALCON_PDN1 (+0x14), active-low (0 = ON, 1 = OFF).
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <dt-bindings/clock/mt6577-clk.h>
++
++#define APMIXED_ARMPLL_CON0	0x100
++#define APMIXED_MAINPLL_CON0	0x120
++#define APMIXED_UPLL_CON0	0x160
++#define APMIXED_WPLL_CON0	0x1c0
++
++#define PERI_GLOBALCON_PDN0	0x10
++#define PERI_GLOBALCON_PDN1	0x14
++
++struct mt6577_pll {
++	struct clk_hw hw;
++	void __iomem *reg;
++	unsigned long rate;
++	unsigned int lock_us;
++	bool active_high;
++};
++
++#define to_mt6577_pll(_hw) container_of(_hw, struct mt6577_pll, hw)
++
++struct mt6577_pll_desc {
++	unsigned int id;
++	const char *name;
++	u32 reg_ofs;
++	unsigned long rate;
++	unsigned int lock_us;
++	bool active_high;
++	unsigned long flags;
++};
++
++struct mt6577_gate {
++	struct clk_hw hw;
++	void __iomem *reg;
++	u8 bit;
++};
++
++#define to_mt6577_gate(_hw) container_of(_hw, struct mt6577_gate, hw)
++
++struct mt6577_gate_desc {
++	unsigned int id;
++	const char *name;
++	const char *parent;
++	u32 reg_ofs;
++	u8 bit;
++	unsigned long flags;
++};
++
++static DEFINE_SPINLOCK(mt6577_clk_lock);
++
++static int mt6577_pll_prepare(struct clk_hw *hw)
++{
++	struct mt6577_pll *pll = to_mt6577_pll(hw);
++	unsigned long flags;
++	u16 val;
++
++	spin_lock_irqsave(&mt6577_clk_lock, flags);
++	val = readw(pll->reg);
++	if (pll->active_high)
++		val |= BIT(0);
++	else
++		val &= ~BIT(0);
++	writew(val, pll->reg);
++	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
++
++	udelay(pll->lock_us);
++	return 0;
++}
++
++static void mt6577_pll_unprepare(struct clk_hw *hw)
++{
++	struct mt6577_pll *pll = to_mt6577_pll(hw);
++	unsigned long flags;
++	u16 val;
++
++	spin_lock_irqsave(&mt6577_clk_lock, flags);
++	val = readw(pll->reg);
++	if (pll->active_high)
++		val &= ~BIT(0);
++	else
++		val |= BIT(0);
++	writew(val, pll->reg);
++	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
++}
++
++static int mt6577_pll_is_prepared(struct clk_hw *hw)
++{
++	struct mt6577_pll *pll = to_mt6577_pll(hw);
++	u16 val = readw(pll->reg);
++
++	return pll->active_high ? !!(val & BIT(0)) : !(val & BIT(0));
++}
++
++static unsigned long mt6577_pll_recalc_rate(struct clk_hw *hw,
++					    unsigned long parent_rate)
++{
++	return to_mt6577_pll(hw)->rate;
++}
++
++static const struct clk_ops mt6577_pll_ops = {
++	.prepare	= mt6577_pll_prepare,
++	.unprepare	= mt6577_pll_unprepare,
++	.is_prepared	= mt6577_pll_is_prepared,
++	.recalc_rate	= mt6577_pll_recalc_rate,
++};
++
++static const struct mt6577_pll_desc mt6577_plls[] __initconst = {
++	{ CLK_APMIXED_ARMPLL,  "armpll",  APMIXED_ARMPLL_CON0,  1200000000UL, 30, false, CLK_IS_CRITICAL },
++	{ CLK_APMIXED_MAINPLL, "mainpll", APMIXED_MAINPLL_CON0, 1001000000UL, 30, false, CLK_IS_CRITICAL },
++	{ CLK_APMIXED_UPLL,    "upll",    APMIXED_UPLL_CON0,      48000000UL, 20, false, 0 },
++	{ CLK_APMIXED_WPLL,    "wpll",    APMIXED_WPLL_CON0,     197000000UL, 30, true,  CLK_IS_CRITICAL },
++};
++
++static void __init mt6577_apmixedsys_init(struct device_node *node)
++{
++	struct clk_hw_onecell_data *clk_data;
++	void __iomem *base;
++	int i, ret;
++
++	base = of_iomap(node, 0);
++	if (!base) {
++		pr_err("%pOF: failed to map APMIXEDSYS\n", node);
++		return;
++	}
++
++	clk_data = kzalloc(struct_size(clk_data, hws, CLK_APMIXED_NR_CLK),
++			   GFP_KERNEL);
++	if (!clk_data)
++		return;
++	clk_data->num = CLK_APMIXED_NR_CLK;
++
++	for (i = 0; i < ARRAY_SIZE(mt6577_plls); i++) {
++		const struct mt6577_pll_desc *d = &mt6577_plls[i];
++		struct clk_init_data init = {
++			.name = d->name,
++			.ops = &mt6577_pll_ops,
++			.flags = d->flags,
++		};
++		struct mt6577_pll *pll;
++
++		pll = kzalloc(sizeof(*pll), GFP_KERNEL);
++		if (!pll) {
++			clk_data->hws[d->id] = ERR_PTR(-ENOMEM);
++			continue;
++		}
++		pll->reg = base + d->reg_ofs;
++		pll->rate = d->rate;
++		pll->lock_us = d->lock_us;
++		pll->active_high = d->active_high;
++		pll->hw.init = &init;
++
++		ret = clk_hw_register(NULL, &pll->hw);
++		if (ret) {
++			pr_err("mt6577-clk: failed to register PLL %s: %d\n",
++			       d->name, ret);
++			kfree(pll);
++			clk_data->hws[d->id] = ERR_PTR(ret);
++			continue;
++		}
++		clk_data->hws[d->id] = &pll->hw;
++	}
++
++	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
++	if (ret)
++		pr_err("%pOF: failed to register APMIXEDSYS provider: %d\n",
++		       node, ret);
++}
++CLK_OF_DECLARE(mt6577_apmixedsys, "mediatek,mt6577-apmixedsys",
++	       mt6577_apmixedsys_init);
++
++static int mt6577_gate_enable(struct clk_hw *hw)
++{
++	struct mt6577_gate *gate = to_mt6577_gate(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&mt6577_clk_lock, flags);
++	val = readl(gate->reg);
++	val &= ~BIT(gate->bit);
++	writel(val, gate->reg);
++	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
++
++	return 0;
++}
++
++static void mt6577_gate_disable(struct clk_hw *hw)
++{
++	struct mt6577_gate *gate = to_mt6577_gate(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&mt6577_clk_lock, flags);
++	val = readl(gate->reg);
++	val |= BIT(gate->bit);
++	writel(val, gate->reg);
++	spin_unlock_irqrestore(&mt6577_clk_lock, flags);
++}
++
++static int mt6577_gate_is_enabled(struct clk_hw *hw)
++{
++	struct mt6577_gate *gate = to_mt6577_gate(hw);
++
++	return !(readl(gate->reg) & BIT(gate->bit));
++}
++
++static const struct clk_ops mt6577_gate_ops = {
++	.enable		= mt6577_gate_enable,
++	.disable	= mt6577_gate_disable,
++	.is_enabled	= mt6577_gate_is_enabled,
++};
++
++#define GATE_PDN0(_id, _name, _parent, _bit, _flags) \
++	{ _id, _name, _parent, PERI_GLOBALCON_PDN0, _bit, _flags }
++#define GATE_PDN1(_id, _name, _parent, _bit, _flags) \
++	{ _id, _name, _parent, PERI_GLOBALCON_PDN1, _bit, _flags }
++
++static const struct mt6577_gate_desc mt6577_peri_gates[] __initconst = {
++	GATE_PDN0(CLK_PERI_NFI,      "peri_nfi",      "peri_26m",        0,  0),
++	GATE_PDN0(CLK_PERI_THERM,    "peri_therm",    "peri_26m",        1,  0),
++	GATE_PDN0(CLK_PERI_PWM1,     "peri_pwm1",     "peri_26m",        2,  0),
++	GATE_PDN0(CLK_PERI_PWM2,     "peri_pwm2",     "peri_26m",        3,  0),
++	GATE_PDN0(CLK_PERI_PWM3,     "peri_pwm3",     "peri_26m",        4,  0),
++	GATE_PDN0(CLK_PERI_PWM456,   "peri_pwm456",   "peri_26m",        5,  CLK_IS_CRITICAL),
++	GATE_PDN0(CLK_PERI_PWM7,     "peri_pwm7",     "peri_26m",        6,  0),
++	GATE_PDN0(CLK_PERI_SIMIF0,   "peri_simif0",   "peri_26m",        7,  0),
++	GATE_PDN0(CLK_PERI_SIMIF1,   "peri_simif1",   "peri_26m",        8,  0),
++	GATE_PDN0(CLK_PERI_USB1,     "peri_usb1",     "upll",            9,  0),
++	GATE_PDN0(CLK_PERI_USB2,     "peri_usb2",     "upll",            10, 0),
++	GATE_PDN0(CLK_PERI_CCIF,     "peri_ccif",     "peri_26m",        11, 0),
++	GATE_PDN0(CLK_PERI_APDMA,    "peri_apdma",    "peri_26m",        12, 0),
++	GATE_PDN0(CLK_PERI_APXGPT,   "peri_apxgpt",   "peri_26m",        13, CLK_IS_CRITICAL),
++	GATE_PDN0(CLK_PERI_MSDC0,    "peri_msdc0",    "wpll",            15, 0),
++	GATE_PDN0(CLK_PERI_MSDC1,    "peri_msdc1",    "wpll",            16, 0),
++	GATE_PDN0(CLK_PERI_MSDC2,    "peri_msdc2",    "wpll",            17, 0),
++	GATE_PDN0(CLK_PERI_MSDC3,    "peri_msdc3",    "wpll",            18, 0),
++	GATE_PDN0(CLK_PERI_APHIF,    "peri_aphif",    "peri_26m",        19, 0),
++	GATE_PDN0(CLK_PERI_MDHIF,    "peri_mdhif",    "peri_26m",        20, 0),
++	GATE_PDN0(CLK_PERI_NLI_ARB,  "peri_nli_arb",  "peri_26m",        21, 0),
++	GATE_PDN0(CLK_PERI_ACCDET,   "peri_accdet",   "peri_26m",        22, 0),
++	GATE_PDN0(CLK_PERI_IRDA,     "peri_irda",     "peri_26m",        23, 0),
++	GATE_PDN0(CLK_PERI_UART0,    "peri_uart0",    "oscillator_uart", 24, CLK_IS_CRITICAL),
++	GATE_PDN0(CLK_PERI_UART1,    "peri_uart1",    "oscillator_uart", 25, 0),
++	GATE_PDN0(CLK_PERI_UART2,    "peri_uart2",    "oscillator_uart", 26, 0),
++	GATE_PDN0(CLK_PERI_UART3,    "peri_uart3",    "oscillator_uart", 27, 0),
++	GATE_PDN0(CLK_PERI_I2C0,     "peri_i2c0",     "peri_i2c_src",    28, 0),
++	GATE_PDN0(CLK_PERI_I2C1,     "peri_i2c1",     "peri_i2c_src",    29, 0),
++	GATE_PDN0(CLK_PERI_I2C_DUAL, "peri_i2c_dual", "peri_i2c_src",    30, 0),
++	GATE_PDN0(CLK_PERI_AUXADC,   "peri_auxadc",   "peri_26m",        31, 0),
++	GATE_PDN1(CLK_PERI_HACC,     "peri_hacc",     "peri_26m",        0,  0),
++	GATE_PDN1(CLK_PERI_TRNG,     "peri_trng",     "peri_26m",        1,  0),
++};
++
++static void __init mt6577_pericfg_init(struct device_node *node)
++{
++	struct clk_hw_onecell_data *clk_data;
++	void __iomem *base;
++	int i, ret;
++
++	base = of_iomap(node, 0);
++	if (!base) {
++		pr_err("%pOF: failed to map PERICFG\n", node);
++		return;
++	}
++
++	clk_hw_register_fixed_rate(NULL, "peri_26m", NULL, 0, 26000000UL);
++	clk_hw_register_fixed_rate(NULL, "peri_i2c_src", NULL, 0, 16250000UL);
++
++	clk_data = kzalloc(struct_size(clk_data, hws, CLK_PERI_NR_CLK),
++			   GFP_KERNEL);
++	if (!clk_data)
++		return;
++	clk_data->num = CLK_PERI_NR_CLK;
++
++	for (i = 0; i < CLK_PERI_NR_CLK; i++)
++		clk_data->hws[i] = ERR_PTR(-ENOENT);
++
++	for (i = 0; i < ARRAY_SIZE(mt6577_peri_gates); i++) {
++		const struct mt6577_gate_desc *d = &mt6577_peri_gates[i];
++		struct clk_init_data init = {
++			.name = d->name,
++			.ops = &mt6577_gate_ops,
++			.parent_names = &d->parent,
++			.num_parents = 1,
++			.flags = d->flags,
++		};
++		struct mt6577_gate *gate;
++
++		gate = kzalloc(sizeof(*gate), GFP_KERNEL);
++		if (!gate) {
++			clk_data->hws[d->id] = ERR_PTR(-ENOMEM);
++			continue;
++		}
++		gate->reg = base + d->reg_ofs;
++		gate->bit = d->bit;
++		gate->hw.init = &init;
++
++		ret = clk_hw_register(NULL, &gate->hw);
++		if (ret) {
++			pr_err("mt6577-clk: failed to register gate %s: %d\n",
++			       d->name, ret);
++			kfree(gate);
++			clk_data->hws[d->id] = ERR_PTR(ret);
++			continue;
++		}
++		clk_data->hws[d->id] = &gate->hw;
++	}
++
++	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, clk_data);
++	if (ret)
++		pr_err("%pOF: failed to register PERICFG provider: %d\n",
++		       node, ret);
++}
++CLK_OF_DECLARE(mt6577_pericfg, "mediatek,mt6577-pericfg",
++	       mt6577_pericfg_init);
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index b0185c096..16d4896c3 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -868,6 +868,13 @@ config I2C_MPC
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called i2c-mpc.
+ 
++config I2C_MT6577
++	tristate "MediaTek MT6577 PIO I2C adapter"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF && COMMON_CLK
++	help
++	  This selects the PIO I2C bus driver for MediaTek MT6577/MT8317 SoCs.
++
+ config I2C_MT65XX
+ 	tristate "MediaTek I2C adapter"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index ecc07c50f..aa5f261b3 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -83,6 +83,7 @@ obj-$(CONFIG_I2C_LS2X)		+= i2c-ls2x.o
+ obj-$(CONFIG_I2C_MESON)		+= i2c-meson.o
+ obj-$(CONFIG_I2C_MICROCHIP_CORE)	+= i2c-microchip-corei2c.o
+ obj-$(CONFIG_I2C_MPC)		+= i2c-mpc.o
++obj-$(CONFIG_I2C_MT6577)	+= i2c-mt6577.o
+ obj-$(CONFIG_I2C_MT65XX)	+= i2c-mt65xx.o
+ obj-$(CONFIG_I2C_MT7621)	+= i2c-mt7621.o
+ obj-$(CONFIG_I2C_MV64XXX)	+= i2c-mv64xxx.o
+diff --git a/drivers/i2c/busses/i2c-mt6577.c b/drivers/i2c/busses/i2c-mt6577.c
+new file mode 100644
+index 000000000..9a1c54a1d
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-mt6577.c
+@@ -0,0 +1,411 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6577 / MT8317 PIO I2C controller driver
++ *
++ * Based on MediaTek MT6577 vendor I2C driver register map and timing math.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define OFFSET_DATA_PORT	0x00
++#define OFFSET_SLAVE_ADDR	0x04
++#define OFFSET_INTR_MASK	0x08
++#define OFFSET_INTR_STAT	0x0c
++#define OFFSET_CONTROL		0x10
++#define OFFSET_TRANSFER_LEN	0x14
++#define OFFSET_TRANSAC_LEN	0x18
++#define OFFSET_DELAY_LEN	0x1c
++#define OFFSET_TIMING		0x20
++#define OFFSET_START		0x24
++#define OFFSET_FIFO_STAT	0x30
++#define OFFSET_FIFO_ADDR_CLR	0x38
++#define OFFSET_IO_CONFIG	0x40
++#define OFFSET_HS		0x48
++#define OFFSET_SOFTRESET	0x50
++#define OFFSET_IRQSEL		0x60
++
++#define I2C_CONTROL_RS			BIT(1)
++#define I2C_CONTROL_CLK_EXT_EN		BIT(3)
++#define I2C_CONTROL_DIR_CHANGE		BIT(4)
++#define I2C_CONTROL_ACKERR_DET_EN	BIT(5)
++
++#define I2C_TRANSAC_COMP	BIT(0)
++#define I2C_ACKERR		BIT(1)
++#define I2C_HS_NACKERR		BIT(2)
++#define I2C_INTR_ALL		(I2C_TRANSAC_COMP | I2C_ACKERR | I2C_HS_NACKERR)
++
++#define I2C_FIFO_SIZE		8
++#define I2C_FIFO_STAT_LEN(v)	(((v) >> 4) & 0x0f)
++
++#define MAX_SAMPLE_CNT_DIV	8
++#define MAX_STEP_CNT_DIV	64
++
++#define I2C_DEFAULT_SPEED_HZ	100000
++#define I2C_DEFAULT_CLK_HZ	16250000
++
++struct mt6577_i2c {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *clk;
++	struct i2c_adapter adap;
++	wait_queue_head_t wait;
++	atomic_t trans_stop;
++	u32 irq_stat;
++	u32 bus_freq;
++	u32 clk_rate;
++	bool skip_softreset_on_err;
++};
++
++static int mt6577_i2c_set_speed(struct mt6577_i2c *i2c)
++{
++	unsigned long hclk_khz = i2c->clk_rate / 1000;
++	unsigned long khz = i2c->bus_freq / 1000;
++	unsigned long diff, min_diff = hclk_khz;
++	unsigned short sample_cnt, step_cnt;
++	unsigned short best_sample = MAX_SAMPLE_CNT_DIV;
++	unsigned short best_step = MAX_STEP_CNT_DIV;
++	unsigned long sclk;
++	u16 timing, hs;
++
++	if (!khz)
++		khz = I2C_DEFAULT_SPEED_HZ / 1000;
++
++	for (sample_cnt = 1; sample_cnt <= MAX_SAMPLE_CNT_DIV; sample_cnt++) {
++		for (step_cnt = 2; step_cnt <= MAX_STEP_CNT_DIV; step_cnt++) {
++			sclk = (hclk_khz >> 1) / (sample_cnt * step_cnt);
++			if (sclk > khz)
++				continue;
++			diff = khz - sclk;
++			if (diff < min_diff) {
++				min_diff = diff;
++				best_sample = sample_cnt;
++				best_step = step_cnt;
++			}
++		}
++	}
++
++	sclk = hclk_khz / (2 * best_sample * best_step);
++	if (sclk > khz) {
++		dev_err(i2c->dev, "unsupported I2C speed %lu kHz (clk %lu kHz)\n",
++			khz, hclk_khz);
++		return -EINVAL;
++	}
++
++	best_sample--;
++	best_step--;
++
++	timing = readw(i2c->base + OFFSET_TIMING);
++	timing &= ~((0x7 << 8) | 0x3f);
++	timing |= ((best_sample & 0x7) << 8) | (best_step & 0x3f);
++	writew(timing, i2c->base + OFFSET_TIMING);
++
++	hs = readw(i2c->base + OFFSET_HS);
++	hs &= ~BIT(0);
++	writew(hs, i2c->base + OFFSET_HS);
++
++	return 0;
++}
++
++static irqreturn_t mt6577_i2c_irq(int irq, void *dev_id)
++{
++	struct mt6577_i2c *i2c = dev_id;
++
++	writel(0, i2c->base + OFFSET_INTR_MASK);
++	i2c->irq_stat = readl(i2c->base + OFFSET_INTR_STAT);
++	writel(I2C_INTR_ALL, i2c->base + OFFSET_INTR_STAT);
++	atomic_set(&i2c->trans_stop, 1);
++	wake_up(&i2c->wait);
++
++	return IRQ_HANDLED;
++}
++
++static void mt6577_i2c_cleanup_err(struct mt6577_i2c *i2c, bool timeout)
++{
++	if (timeout && !i2c->skip_softreset_on_err)
++		writel(0x1, i2c->base + OFFSET_SOFTRESET);
++	writel(0x0, i2c->base + OFFSET_SLAVE_ADDR);
++	writel(I2C_INTR_ALL, i2c->base + OFFSET_INTR_STAT);
++	writel(0x1, i2c->base + OFFSET_FIFO_ADDR_CLR);
++}
++
++static int mt6577_i2c_do_msg(struct mt6577_i2c *i2c, struct i2c_msg *wr,
++			     struct i2c_msg *rd)
++{
++	bool is_wrrd = wr && rd;
++	struct i2c_msg *primary = wr ? wr : rd;
++	u16 wlen = wr ? wr->len : 0;
++	u16 rlen = rd ? rd->len : 0;
++	u16 widx = 0, ridx = 0;
++	u16 control = I2C_CONTROL_ACKERR_DET_EN | I2C_CONTROL_CLK_EXT_EN;
++	u32 addr_reg;
++	unsigned long deadline;
++	long tmo;
++	int ret = 0;
++
++	if (!primary->addr)
++		return -EINVAL;
++	if (!wlen && !rlen)
++		return -EOPNOTSUPP;
++	if (wlen > 255 || rlen > 255)
++		return -EOPNOTSUPP;
++	if (is_wrrd && (wlen > I2C_FIFO_SIZE || rlen > 31))
++		return -EOPNOTSUPP;
++
++	atomic_set(&i2c->trans_stop, 0);
++	i2c->irq_stat = 0;
++
++	if (is_wrrd) {
++		control |= I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS;
++		addr_reg = (primary->addr << 1) & ~0x1;
++	} else if (rd) {
++		addr_reg = (primary->addr << 1) | 0x1;
++	} else {
++		addr_reg = (primary->addr << 1) & ~0x1;
++	}
++
++	writel(0x0, i2c->base + OFFSET_IRQSEL);
++	writel(addr_reg, i2c->base + OFFSET_SLAVE_ADDR);
++	writel(I2C_INTR_ALL, i2c->base + OFFSET_INTR_STAT);
++	writel(I2C_INTR_ALL, i2c->base + OFFSET_INTR_MASK);
++	writel(0x1, i2c->base + OFFSET_FIFO_ADDR_CLR);
++	writel(control, i2c->base + OFFSET_CONTROL);
++	if (!(control & I2C_CONTROL_RS))
++		writel(0x2, i2c->base + OFFSET_DELAY_LEN);
++	writew(0x3, i2c->base + OFFSET_IO_CONFIG);
++
++	if (is_wrrd) {
++		writel((wlen & 0xff) | ((rlen & 0x1f) << 8),
++		       i2c->base + OFFSET_TRANSFER_LEN);
++		writel(2, i2c->base + OFFSET_TRANSAC_LEN);
++	} else {
++		writel((wlen ? wlen : rlen) & 0xff,
++		       i2c->base + OFFSET_TRANSFER_LEN);
++		writel(1, i2c->base + OFFSET_TRANSAC_LEN);
++	}
++
++	/* Pre-fill TX FIFO (up to 8 bytes) before starting transfer */
++	while (widx < wlen && widx < I2C_FIFO_SIZE) {
++		writeb(wr->buf[widx], i2c->base + OFFSET_DATA_PORT);
++		widx++;
++	}
++
++	mb();
++	writel(0x1, i2c->base + OFFSET_START);
++
++	deadline = jiffies + msecs_to_jiffies(500);
++
++	/* Poll FIFO for transfers exceeding the 8-byte hardware FIFO */
++	if (wr && wlen > I2C_FIFO_SIZE) {
++		while (widx < wlen && !atomic_read(&i2c->trans_stop)) {
++			u32 used = I2C_FIFO_STAT_LEN(readl(i2c->base + OFFSET_FIFO_STAT));
++
++			if (used < I2C_FIFO_SIZE) {
++				u32 space = I2C_FIFO_SIZE - used;
++
++				while (space-- && widx < wlen) {
++					writeb(wr->buf[widx],
++					       i2c->base + OFFSET_DATA_PORT);
++					widx++;
++				}
++			} else {
++				if (time_after(jiffies, deadline))
++					break;
++				udelay(20);
++			}
++		}
++	} else if (rd && rlen > I2C_FIFO_SIZE) {
++		while (ridx < rlen && !atomic_read(&i2c->trans_stop)) {
++			u32 avail = I2C_FIFO_STAT_LEN(readl(i2c->base + OFFSET_FIFO_STAT));
++
++			if (avail > 0) {
++				while (avail-- && ridx < rlen) {
++					rd->buf[ridx] = readb(i2c->base + OFFSET_DATA_PORT);
++					ridx++;
++				}
++			} else {
++				if (time_after(jiffies, deadline))
++					break;
++				udelay(20);
++			}
++		}
++	}
++
++	tmo = wait_event_timeout(i2c->wait, atomic_read(&i2c->trans_stop),
++				 msecs_to_jiffies(500));
++	if (tmo == 0) {
++		mt6577_i2c_cleanup_err(i2c, true);
++		return -ETIMEDOUT;
++	}
++
++	if (i2c->irq_stat & (I2C_ACKERR | I2C_HS_NACKERR)) {
++		mt6577_i2c_cleanup_err(i2c, false);
++		return -ENXIO;
++	}
++
++	if (!(i2c->irq_stat & I2C_TRANSAC_COMP)) {
++		mt6577_i2c_cleanup_err(i2c, false);
++		return -EIO;
++	}
++
++	if (rd) {
++		u32 avail = I2C_FIFO_STAT_LEN(readl(i2c->base + OFFSET_FIFO_STAT));
++
++		while (avail-- && ridx < rlen) {
++			rd->buf[ridx] = readb(i2c->base + OFFSET_DATA_PORT);
++			ridx++;
++		}
++		if (ridx < rlen)
++			ret = -EIO;
++	}
++
++	return ret;
++}
++
++static int mt6577_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			   int num)
++{
++	struct mt6577_i2c *i2c = i2c_get_adapdata(adap);
++	int i = 0, ret;
++
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return ret;
++
++	ret = mt6577_i2c_set_speed(i2c);
++	if (ret)
++		goto out_clk;
++
++	while (i < num) {
++		if (i + 1 < num &&
++		    !(msgs[i].flags & I2C_M_RD) &&
++		    (msgs[i + 1].flags & I2C_M_RD) &&
++		    msgs[i].addr == msgs[i + 1].addr &&
++		    msgs[i].len > 0 && msgs[i].len <= I2C_FIFO_SIZE &&
++		    msgs[i + 1].len > 0 && msgs[i + 1].len <= 31) {
++			ret = mt6577_i2c_do_msg(i2c, &msgs[i], &msgs[i + 1]);
++			if (ret)
++				goto out_clk;
++			i += 2;
++		} else if (msgs[i].flags & I2C_M_RD) {
++			ret = mt6577_i2c_do_msg(i2c, NULL, &msgs[i]);
++			if (ret)
++				goto out_clk;
++			i++;
++		} else {
++			ret = mt6577_i2c_do_msg(i2c, &msgs[i], NULL);
++			if (ret)
++				goto out_clk;
++			i++;
++		}
++	}
++
++	ret = num;
++
++out_clk:
++	clk_disable_unprepare(i2c->clk);
++	return ret;
++}
++
++static u32 mt6577_i2c_func(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
++}
++
++static const struct i2c_algorithm mt6577_i2c_algo = {
++	.master_xfer	= mt6577_i2c_xfer,
++	.functionality	= mt6577_i2c_func,
++};
++
++static int mt6577_i2c_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct mt6577_i2c *i2c;
++	int irq, ret;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++
++	i2c->dev = dev;
++	init_waitqueue_head(&i2c->wait);
++
++	i2c->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	/* Avoid soft-resetting I2C2 (dual-channel PMIC bus) on error */
++	if (res && res->start == 0xc1014000)
++		i2c->skip_softreset_on_err = true;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	i2c->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(i2c->clk))
++		return PTR_ERR(i2c->clk);
++
++	i2c->clk_rate = clk_get_rate(i2c->clk);
++	if (!i2c->clk_rate)
++		i2c->clk_rate = I2C_DEFAULT_CLK_HZ;
++
++	if (of_property_read_u32(dev->of_node, "clock-frequency", &i2c->bus_freq))
++		i2c->bus_freq = I2C_DEFAULT_SPEED_HZ;
++
++	ret = clk_prepare_enable(i2c->clk);
++	if (ret)
++		return ret;
++
++	if (!i2c->skip_softreset_on_err)
++		writel(0x1, i2c->base + OFFSET_SOFTRESET);
++	writel(0, i2c->base + OFFSET_INTR_MASK);
++	writel(I2C_INTR_ALL, i2c->base + OFFSET_INTR_STAT);
++	writel(0x1, i2c->base + OFFSET_FIFO_ADDR_CLR);
++	ret = mt6577_i2c_set_speed(i2c);
++	clk_disable_unprepare(i2c->clk);
++	if (ret)
++		return ret;
++
++	ret = devm_request_irq(dev, irq, mt6577_i2c_irq, 0,
++			       dev_name(dev), i2c);
++	if (ret)
++		return ret;
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &mt6577_i2c_algo;
++	i2c->adap.dev.parent = dev;
++	i2c->adap.dev.of_node = dev->of_node;
++	i2c->adap.timeout = msecs_to_jiffies(1000);
++	i2c->adap.retries = 1;
++	strscpy(i2c->adap.name, "mt6577-i2c", sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++
++	return devm_i2c_add_adapter(dev, &i2c->adap);
++}
++
++static const struct of_device_id mt6577_i2c_of_match[] = {
++	{ .compatible = "mediatek,mt6577-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_i2c_of_match);
++
++static struct platform_driver mt6577_i2c_driver = {
++	.probe	= mt6577_i2c_probe,
++	.driver	= {
++		.name		= "mt6577-i2c",
++		.of_match_table	= mt6577_i2c_of_match,
++	},
++};
++module_platform_driver(mt6577_i2c_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6577 PIO I2C controller driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index dde19a381..1cce16366 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -407,6 +407,8 @@ struct mtk_mmc_compatible {
+ 	bool enhance_rx;
+ 	bool support_64g;
+ 	bool use_internal_cd;
++	bool no_pinctrl;
++	bool no_emmc50;
+ };
+ 
+ struct msdc_tune_para {
+@@ -508,6 +510,21 @@ static const struct mtk_mmc_compatible mt2712_compat = {
+ 	.support_64g = true,
+ };
+ 
++static const struct mtk_mmc_compatible mt6577_compat = {
++	.clk_div_bits = 8,
++	.recheck_sdio_irq = true,
++	.hs400_tune = false,
++	.pad_tune_reg = MSDC_PAD_TUNE,
++	.async_fifo = false,
++	.data_tune = false,
++	.busy_check = false,
++	.stop_clk_fix = false,
++	.enhance_rx = false,
++	.support_64g = false,
++	.no_pinctrl = true,
++	.no_emmc50 = true,
++};
++
+ static const struct mtk_mmc_compatible mt6779_compat = {
+ 	.clk_div_bits = 12,
+ 	.recheck_sdio_irq = false,
+@@ -626,6 +643,7 @@ static const struct mtk_mmc_compatible mt8516_compat = {
+ static const struct of_device_id msdc_of_ids[] = {
+ 	{ .compatible = "mediatek,mt2701-mmc", .data = &mt2701_compat},
+ 	{ .compatible = "mediatek,mt2712-mmc", .data = &mt2712_compat},
++	{ .compatible = "mediatek,mt6577-mmc", .data = &mt6577_compat},
+ 	{ .compatible = "mediatek,mt6779-mmc", .data = &mt6779_compat},
+ 	{ .compatible = "mediatek,mt6795-mmc", .data = &mt6795_compat},
+ 	{ .compatible = "mediatek,mt7620-mmc", .data = &mt7620_compat},
+@@ -986,8 +1004,9 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
+ 		}
+ 	} else {
+ 		writel(host->saved_tune_para.iocon, host->base + MSDC_IOCON);
+-		writel(host->saved_tune_para.pad_cmd_tune,
+-		       host->base + PAD_CMD_TUNE);
++		if (!host->dev_comp->no_emmc50)
++			writel(host->saved_tune_para.pad_cmd_tune,
++			       host->base + PAD_CMD_TUNE);
+ 		if (host->top_base) {
+ 			writel(host->saved_tune_para.emmc_top_control,
+ 			       host->top_base + EMMC_TOP_CONTROL);
+@@ -1520,10 +1539,12 @@ static int msdc_ops_switch_volt(struct mmc_host *mmc, struct mmc_ios *ios)
+ 		}
+ 
+ 		/* Apply different pinctrl settings for different signal voltage */
+-		if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
+-			pinctrl_select_state(host->pinctrl, host->pins_uhs);
+-		else
+-			pinctrl_select_state(host->pinctrl, host->pins_default);
++		if (!host->dev_comp->no_pinctrl) {
++			if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
++				pinctrl_select_state(host->pinctrl, host->pins_uhs);
++			else
++				pinctrl_select_state(host->pinctrl, host->pins_default);
++		}
+ 	}
+ 	return 0;
+ }
+@@ -1758,7 +1779,8 @@ static void msdc_init_hw(struct msdc_host *host)
+ 	writel(0x403c0046, host->base + MSDC_PATCH_BIT);
+ 	sdr_set_field(host->base + MSDC_PATCH_BIT, MSDC_CKGEN_MSDC_DLY_SEL, 1);
+ 	writel(0xffff4089, host->base + MSDC_PATCH_BIT1);
+-	sdr_set_bits(host->base + EMMC50_CFG0, EMMC50_CFG_CFCSTS_SEL);
++	if (!host->dev_comp->no_emmc50)
++		sdr_set_bits(host->base + EMMC50_CFG0, EMMC50_CFG_CFCSTS_SEL);
+ 
+ 	if (host->dev_comp->stop_clk_fix) {
+ 		sdr_set_field(host->base + MSDC_PATCH_BIT1,
+@@ -2367,7 +2389,8 @@ static int msdc_execute_tuning(struct mmc_host *mmc, u32 opcode)
+ tune_done:
+ 	host->saved_tune_para.iocon = readl(host->base + MSDC_IOCON);
+ 	host->saved_tune_para.pad_tune = readl(host->base + tune_reg);
+-	host->saved_tune_para.pad_cmd_tune = readl(host->base + PAD_CMD_TUNE);
++	if (!host->dev_comp->no_emmc50)
++		host->saved_tune_para.pad_cmd_tune = readl(host->base + PAD_CMD_TUNE);
+ 	if (host->top_base) {
+ 		host->saved_tune_para.emmc_top_control = readl(host->top_base +
+ 				EMMC_TOP_CONTROL);
+@@ -2808,41 +2831,46 @@ static int msdc_drv_probe(struct platform_device *pdev)
+ 	if (host->irq < 0)
+ 		return host->irq;
+ 
+-	host->pinctrl = devm_pinctrl_get(&pdev->dev);
+-	if (IS_ERR(host->pinctrl))
+-		return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
+-				     "Cannot find pinctrl");
++	host->dev = &pdev->dev;
++	host->dev_comp = of_device_get_match_data(&pdev->dev);
++	if (!host->dev_comp)
++		return -EINVAL;
+ 
+-	host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
+-	if (IS_ERR(host->pins_default)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
+-		return PTR_ERR(host->pins_default);
+-	}
++	if (!host->dev_comp->no_pinctrl) {
++		host->pinctrl = devm_pinctrl_get(&pdev->dev);
++		if (IS_ERR(host->pinctrl))
++			return dev_err_probe(&pdev->dev, PTR_ERR(host->pinctrl),
++					     "Cannot find pinctrl");
+ 
+-	host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
+-	if (IS_ERR(host->pins_uhs)) {
+-		dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
+-		return PTR_ERR(host->pins_uhs);
+-	}
++		host->pins_default = pinctrl_lookup_state(host->pinctrl, "default");
++		if (IS_ERR(host->pins_default)) {
++			dev_err(&pdev->dev, "Cannot find pinctrl default!\n");
++			return PTR_ERR(host->pins_default);
++		}
+ 
+-	/* Support for SDIO eint irq ? */
+-	if ((mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ) && (mmc->pm_caps & MMC_PM_KEEP_POWER)) {
+-		host->eint_irq = platform_get_irq_byname_optional(pdev, "sdio_wakeup");
+-		if (host->eint_irq > 0) {
+-			host->pins_eint = pinctrl_lookup_state(host->pinctrl, "state_eint");
+-			if (IS_ERR(host->pins_eint)) {
+-				dev_err(&pdev->dev, "Cannot find pinctrl eint!\n");
+-				host->pins_eint = NULL;
+-			} else {
+-				device_init_wakeup(&pdev->dev, true);
++		host->pins_uhs = pinctrl_lookup_state(host->pinctrl, "state_uhs");
++		if (IS_ERR(host->pins_uhs)) {
++			dev_err(&pdev->dev, "Cannot find pinctrl uhs!\n");
++			return PTR_ERR(host->pins_uhs);
++		}
++
++		/* Support for SDIO eint irq ? */
++		if ((mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ) && (mmc->pm_caps & MMC_PM_KEEP_POWER)) {
++			host->eint_irq = platform_get_irq_byname_optional(pdev, "sdio_wakeup");
++			if (host->eint_irq > 0) {
++				host->pins_eint = pinctrl_lookup_state(host->pinctrl, "state_eint");
++				if (IS_ERR(host->pins_eint)) {
++					dev_err(&pdev->dev, "Cannot find pinctrl eint!\n");
++					host->pins_eint = NULL;
++				} else {
++					device_init_wakeup(&pdev->dev, true);
++				}
+ 			}
+ 		}
+ 	}
+ 
+ 	msdc_of_property_parse(pdev, host);
+ 
+-	host->dev = &pdev->dev;
+-	host->dev_comp = of_device_get_match_data(&pdev->dev);
+ 	host->src_clk_freq = clk_get_rate(host->src_clk);
+ 	/* Set host parameters to mmc */
+ 	mmc->ops = &mt_msdc_ops;
+@@ -2997,12 +3025,14 @@ static void msdc_save_reg(struct msdc_host *host)
+ 	host->save_para.sdc_cfg = readl(host->base + SDC_CFG);
+ 	host->save_para.patch_bit0 = readl(host->base + MSDC_PATCH_BIT);
+ 	host->save_para.patch_bit1 = readl(host->base + MSDC_PATCH_BIT1);
+-	host->save_para.patch_bit2 = readl(host->base + MSDC_PATCH_BIT2);
+-	host->save_para.pad_ds_tune = readl(host->base + PAD_DS_TUNE);
+-	host->save_para.pad_cmd_tune = readl(host->base + PAD_CMD_TUNE);
+-	host->save_para.emmc50_cfg0 = readl(host->base + EMMC50_CFG0);
+-	host->save_para.emmc50_cfg3 = readl(host->base + EMMC50_CFG3);
+-	host->save_para.sdc_fifo_cfg = readl(host->base + SDC_FIFO_CFG);
++	if (!host->dev_comp->no_emmc50) {
++		host->save_para.patch_bit2 = readl(host->base + MSDC_PATCH_BIT2);
++		host->save_para.pad_ds_tune = readl(host->base + PAD_DS_TUNE);
++		host->save_para.pad_cmd_tune = readl(host->base + PAD_CMD_TUNE);
++		host->save_para.emmc50_cfg0 = readl(host->base + EMMC50_CFG0);
++		host->save_para.emmc50_cfg3 = readl(host->base + EMMC50_CFG3);
++		host->save_para.sdc_fifo_cfg = readl(host->base + SDC_FIFO_CFG);
++	}
+ 	if (host->top_base) {
+ 		host->save_para.emmc_top_control =
+ 			readl(host->top_base + EMMC_TOP_CONTROL);
+@@ -3025,12 +3055,14 @@ static void msdc_restore_reg(struct msdc_host *host)
+ 	writel(host->save_para.sdc_cfg, host->base + SDC_CFG);
+ 	writel(host->save_para.patch_bit0, host->base + MSDC_PATCH_BIT);
+ 	writel(host->save_para.patch_bit1, host->base + MSDC_PATCH_BIT1);
+-	writel(host->save_para.patch_bit2, host->base + MSDC_PATCH_BIT2);
+-	writel(host->save_para.pad_ds_tune, host->base + PAD_DS_TUNE);
+-	writel(host->save_para.pad_cmd_tune, host->base + PAD_CMD_TUNE);
+-	writel(host->save_para.emmc50_cfg0, host->base + EMMC50_CFG0);
+-	writel(host->save_para.emmc50_cfg3, host->base + EMMC50_CFG3);
+-	writel(host->save_para.sdc_fifo_cfg, host->base + SDC_FIFO_CFG);
++	if (!host->dev_comp->no_emmc50) {
++		writel(host->save_para.patch_bit2, host->base + MSDC_PATCH_BIT2);
++		writel(host->save_para.pad_ds_tune, host->base + PAD_DS_TUNE);
++		writel(host->save_para.pad_cmd_tune, host->base + PAD_CMD_TUNE);
++		writel(host->save_para.emmc50_cfg0, host->base + EMMC50_CFG0);
++		writel(host->save_para.emmc50_cfg3, host->base + EMMC50_CFG3);
++		writel(host->save_para.sdc_fifo_cfg, host->base + SDC_FIFO_CFG);
++	}
+ 	if (host->top_base) {
+ 		writel(host->save_para.emmc_top_control,
+ 		       host->top_base + EMMC_TOP_CONTROL);
+diff --git a/drivers/phy/mediatek/Kconfig b/drivers/phy/mediatek/Kconfig
+index 60e00057e..16358289d 100644
+--- a/drivers/phy/mediatek/Kconfig
++++ b/drivers/phy/mediatek/Kconfig
+@@ -2,6 +2,14 @@
+ #
+ # Phy drivers for Mediatek devices
+ #
++config PHY_MT6577_USB
++	tristate "MediaTek MT6577 USB 2.0 PHY Driver"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	select GENERIC_PHY
++	help
++	  Support for the USB 2.0 PHY found in MediaTek MT6577/MT8317 SoCs.
++
+ config PHY_MTK_PCIE
+ 	tristate "MediaTek PCIe-PHY Driver"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/phy/mediatek/Makefile b/drivers/phy/mediatek/Makefile
+index 1b8088df7..4cceb708d 100644
+--- a/drivers/phy/mediatek/Makefile
++++ b/drivers/phy/mediatek/Makefile
+@@ -3,6 +3,7 @@
+ # Makefile for the phy drivers.
+ #
+ 
++obj-$(CONFIG_PHY_MT6577_USB)		+= phy-mt6577-usb.o
+ obj-$(CONFIG_PHY_MTK_DP)		+= phy-mtk-dp.o
+ obj-$(CONFIG_PHY_MTK_PCIE)		+= phy-mtk-pcie.o
+ obj-$(CONFIG_PHY_MTK_TPHY)		+= phy-mtk-tphy.o
+diff --git a/drivers/phy/mediatek/phy-mt6577-usb.c b/drivers/phy/mediatek/phy-mt6577-usb.c
+new file mode 100644
+index 000000000..6440706d2
+--- /dev/null
++++ b/drivers/phy/mediatek/phy-mt6577-usb.c
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6577 / MT8317 USB 2.0 PHY driver
++ *
++ * Ported from MT6577 vendor driver (mtk_usb_custom.c).
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++
++#define MT6577_USBPHY_FRA	48
++#define MT6577_USBPHY_PARA	28
++
++/* Frequency meter / slew rate calibration offsets relative to 0xC1260800 */
++#define MT6577_USBPHY_FM_BASE	(0xf00 - 0x800)
++
++struct mt6577_usb_phy {
++	struct device *dev;
++	void __iomem *base;
++	struct clk *clk;
++};
++
++static inline void usbphy_set8(void __iomem *base, u32 off, u8 mask)
++{
++	writeb(readb(base + off) | mask, base + off);
++}
++
++static inline void usbphy_clr8(void __iomem *base, u32 off, u8 mask)
++{
++	writeb(readb(base + off) & ~mask, base + off);
++}
++
++static void mt6577_usb_phy_hs_slew_rate_cal(struct mt6577_usb_phy *u)
++{
++	void __iomem *base = u->base;
++	unsigned long timeout;
++	bool timed_out = false;
++	u32 data, x;
++	u8 value;
++
++	writeb(0x81, base + 0x12);
++	writeb(0x01, base + MT6577_USBPHY_FM_BASE + 0x11);
++	writeb(0x04, base + MT6577_USBPHY_FM_BASE + 0x01);
++	usbphy_set8(base, MT6577_USBPHY_FM_BASE + 0x03, 0x01);
++
++	timeout = jiffies + msecs_to_jiffies(200);
++	while (!(readb(base + MT6577_USBPHY_FM_BASE + 0x10) & 0x01)) {
++		if (time_after(jiffies, timeout)) {
++			timed_out = true;
++			break;
++		}
++		udelay(10);
++	}
++
++	if (timed_out) {
++		dev_warn(u->dev, "slew rate calibration timed out, using default\n");
++		value = 0x4;
++	} else {
++		data = readl(base + MT6577_USBPHY_FM_BASE + 0x0c);
++		if (!data) {
++			value = 0x4;
++		} else {
++			x = (1024U * MT6577_USBPHY_FRA * MT6577_USBPHY_PARA) / data;
++			value = (u8)(x / 1000U);
++			if ((x - value * 1000U) / 100U >= 5U)
++				value += 1;
++		}
++	}
++
++	usbphy_clr8(base, MT6577_USBPHY_FM_BASE + 0x03, 0x01);
++	usbphy_clr8(base, MT6577_USBPHY_FM_BASE + 0x11, 0x01);
++	writeb(value, base + 0x12);
++}
++
++static int mt6577_usb_phy_init(struct phy *phy)
++{
++	struct mt6577_usb_phy *u = phy_get_drvdata(phy);
++	void __iomem *base = u->base;
++	int ret;
++
++	ret = clk_prepare_enable(u->clk);
++	if (ret)
++		return ret;
++
++	udelay(50);
++	usbphy_clr8(base, 0x6b, 0x04);
++	usbphy_clr8(base, 0x6e, 0x01);
++	usbphy_clr8(base, 0x1c, 0x80);
++	usbphy_clr8(base, 0x02, 0x7f);
++	usbphy_set8(base, 0x02, 0x09);
++	usbphy_clr8(base, 0x22, 0x03);
++	usbphy_clr8(base, 0x6a, 0x04);
++	usbphy_set8(base, 0x1b, 0x08);
++	udelay(800);
++
++	return 0;
++}
++
++static int mt6577_usb_phy_exit(struct phy *phy)
++{
++	struct mt6577_usb_phy *u = phy_get_drvdata(phy);
++
++	clk_disable_unprepare(u->clk);
++	return 0;
++}
++
++static int mt6577_usb_phy_power_on(struct phy *phy)
++{
++	struct mt6577_usb_phy *u = phy_get_drvdata(phy);
++	void __iomem *base = u->base;
++	int ret;
++
++	ret = clk_prepare_enable(u->clk);
++	if (ret)
++		return ret;
++
++	udelay(50);
++	usbphy_clr8(base, 0x6b, 0x04);
++	usbphy_clr8(base, 0x6e, 0x01);
++	usbphy_clr8(base, 0x6a, 0x04);
++
++	usbphy_clr8(base, 0x68, 0x40);
++	usbphy_clr8(base, 0x68, 0x80);
++	usbphy_clr8(base, 0x68, 0x30);
++	usbphy_clr8(base, 0x68, 0x04);
++	usbphy_clr8(base, 0x69, 0x3c);
++
++	usbphy_clr8(base, 0x6a, 0x10);
++	usbphy_clr8(base, 0x6a, 0x20);
++	usbphy_clr8(base, 0x6a, 0x08);
++	usbphy_clr8(base, 0x6a, 0x02);
++	usbphy_clr8(base, 0x6a, 0x80);
++
++	usbphy_clr8(base, 0x1c, 0x80);
++	usbphy_set8(base, 0x1b, 0x08);
++	udelay(800);
++
++	mt6577_usb_phy_hs_slew_rate_cal(u);
++	return 0;
++}
++
++static int mt6577_usb_phy_power_off(struct phy *phy)
++{
++	struct mt6577_usb_phy *u = phy_get_drvdata(phy);
++	void __iomem *base = u->base;
++
++	usbphy_clr8(base, 0x6b, 0x04);
++	usbphy_clr8(base, 0x6e, 0x01);
++	usbphy_clr8(base, 0x6a, 0x04);
++
++	usbphy_set8(base, 0x68, 0xc0);
++	usbphy_clr8(base, 0x68, 0x30);
++	usbphy_set8(base, 0x68, 0x10);
++	usbphy_set8(base, 0x68, 0x04);
++	usbphy_clr8(base, 0x69, 0x3c);
++
++	usbphy_set8(base, 0x6a, 0x3a);
++
++	usbphy_clr8(base, 0x1c, 0x80);
++	usbphy_clr8(base, 0x1b, 0x08);
++	udelay(800);
++
++	usbphy_set8(base, 0x63, 0x02);
++	udelay(1);
++	usbphy_set8(base, 0x6a, 0x04);
++	udelay(1);
++
++	clk_disable_unprepare(u->clk);
++	return 0;
++}
++
++static const struct phy_ops mt6577_usb_phy_ops = {
++	.init		= mt6577_usb_phy_init,
++	.exit		= mt6577_usb_phy_exit,
++	.power_on	= mt6577_usb_phy_power_on,
++	.power_off	= mt6577_usb_phy_power_off,
++	.owner		= THIS_MODULE,
++};
++
++static int mt6577_usb_phy_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct phy_provider *provider;
++	struct mt6577_usb_phy *u;
++	struct phy *phy;
++
++	u = devm_kzalloc(dev, sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++
++	u->dev = dev;
++	u->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(u->base))
++		return PTR_ERR(u->base);
++
++	u->clk = devm_clk_get_optional(dev, "ref");
++	if (IS_ERR(u->clk))
++		return PTR_ERR(u->clk);
++
++	phy = devm_phy_create(dev, NULL, &mt6577_usb_phy_ops);
++	if (IS_ERR(phy))
++		return PTR_ERR(phy);
++
++	phy_set_drvdata(phy, u);
++
++	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	return PTR_ERR_OR_ZERO(provider);
++}
++
++static const struct of_device_id mt6577_usb_phy_of_match[] = {
++	{ .compatible = "mediatek,mt6577-usbphy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_usb_phy_of_match);
++
++static struct platform_driver mt6577_usb_phy_driver = {
++	.probe	= mt6577_usb_phy_probe,
++	.driver	= {
++		.name		= "mt6577-usb-phy",
++		.of_match_table	= mt6577_usb_phy_of_match,
++	},
++};
++module_platform_driver(mt6577_usb_phy_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6577 USB 2.0 PHY driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+index 63c86c046..42dc1484c 100644
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -20,6 +20,9 @@
+ 
+ #define USB_L1INTS		0x00a0
+ #define USB_L1INTM		0x00a4
++#define MTK_MUSB_SWRST		0x0074
++#define MTK_MUSB_SWRST_SWRST	BIT(0)
++#define MTK_MUSB_SWRST_DISUSBRESET BIT(1)
+ #define MTK_MUSB_TXFUNCADDR	0x0480
+ 
+ /* MediaTek controller toggle enable and status reg */
+@@ -264,10 +267,6 @@ static int mtk_musb_init(struct musb *musb)
+ 	musb->is_host = false;
+ 	musb->isr = mtk_musb_interrupt;
+ 
+-	/* Set TX/RX toggle enable */
+-	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
+-	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
+-
+ 	if (musb->port_mode == MUSB_OTG) {
+ 		ret = mtk_otg_switch_init(glue);
+ 		if (ret)
+@@ -282,14 +281,28 @@ static int mtk_musb_init(struct musb *musb)
+ 	if (ret)
+ 		goto err_phy_power_on;
+ 
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6577-musb")) {
++		u16 swrst = musb_readw(musb->mregs, MTK_MUSB_SWRST);
++
++		swrst |= MTK_MUSB_SWRST_SWRST | MTK_MUSB_SWRST_DISUSBRESET;
++		musb_writew(musb->mregs, MTK_MUSB_SWRST, swrst);
++	}
++
++	/* Set TX/RX toggle enable */
++	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
++	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
++
+ 	phy_set_mode(glue->phy, glue->phy_mode);
+ 
+ #if defined(CONFIG_USB_INVENTRA_DMA)
+ 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
+ 		    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
+-#endif
+ 	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
+ 		    USBCOM_INT_STATUS | DMA_INT_STATUS);
++#else
++	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
++		    USBCOM_INT_STATUS);
++#endif
+ 	return 0;
+ 
+ err_phy_power_on:
+@@ -347,7 +360,9 @@ static int mtk_musb_exit(struct musb *musb)
+ }
+ 
+ static const struct musb_platform_ops mtk_musb_ops = {
++#ifdef CONFIG_USB_INVENTRA_DMA
+ 	.quirks = MUSB_DMA_INVENTRA,
++#endif
+ 	.init = mtk_musb_init,
+ 	.get_toggle = mtk_musb_get_toggle,
+ 	.set_toggle = mtk_musb_set_toggle,
+@@ -516,6 +531,7 @@ static void mtk_musb_remove(struct platform_device *pdev)
+ #ifdef CONFIG_OF
+ static const struct of_device_id mtk_musb_match[] = {
+ 	{.compatible = "mediatek,mtk-musb",},
++	{.compatible = "mediatek,mt6577-musb",},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, mtk_musb_match);
+diff --git a/include/dt-bindings/clock/mt6577-clk.h b/include/dt-bindings/clock/mt6577-clk.h
+new file mode 100644
+index 000000000..38efa54f5
+--- /dev/null
++++ b/include/dt-bindings/clock/mt6577-clk.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * Copyright (c) 2026 Lenovo IdeaTab A1000-F Linux Port
++ * Based on MediaTek MT6577 clock manager definitions.
++ */
++
++#ifndef _DT_BINDINGS_CLK_MT6577_H
++#define _DT_BINDINGS_CLK_MT6577_H
++
++/* APMIXEDSYS */
++#define CLK_APMIXED_ARMPLL	0
++#define CLK_APMIXED_MAINPLL	1
++#define CLK_APMIXED_UPLL	2
++#define CLK_APMIXED_WPLL	3
++#define CLK_APMIXED_NR_CLK	4
++
++/* PERICFG (PERI_GLOBALCON_PDN0: bits 0..31, PDN1: bits 32..33) */
++#define CLK_PERI_NFI		0
++#define CLK_PERI_THERM		1
++#define CLK_PERI_PWM1		2
++#define CLK_PERI_PWM2		3
++#define CLK_PERI_PWM3		4
++#define CLK_PERI_PWM456		5
++#define CLK_PERI_PWM7		6
++#define CLK_PERI_SIMIF0		7
++#define CLK_PERI_SIMIF1		8
++#define CLK_PERI_USB1		9
++#define CLK_PERI_USB2		10
++#define CLK_PERI_CCIF		11
++#define CLK_PERI_APDMA		12
++#define CLK_PERI_APXGPT		13
++/* bit 14 is reserved */
++#define CLK_PERI_MSDC0		15
++#define CLK_PERI_MSDC1		16
++#define CLK_PERI_MSDC2		17
++#define CLK_PERI_MSDC3		18
++#define CLK_PERI_APHIF		19
++#define CLK_PERI_MDHIF		20
++#define CLK_PERI_NLI_ARB	21
++#define CLK_PERI_ACCDET		22
++#define CLK_PERI_IRDA		23
++#define CLK_PERI_UART0		24
++#define CLK_PERI_UART1		25
++#define CLK_PERI_UART2		26
++#define CLK_PERI_UART3		27
++#define CLK_PERI_I2C0		28
++#define CLK_PERI_I2C1		29
++#define CLK_PERI_I2C_DUAL	30
++#define CLK_PERI_AUXADC		31
++#define CLK_PERI_HACC		32
++#define CLK_PERI_TRNG		33
++#define CLK_PERI_NR_CLK		34
++
++#endif /* _DT_BINDINGS_CLK_MT6577_H */
+-- 
+2.98.0
+

@@ -1,0 +1,814 @@
+From 76d995aa6b2009f99477eeac77639704a340580d Mon Sep 17 00:00:00 2001
+From: AndriiParf <AndriiParf@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:18:49 +0200
+Subject: [PATCH 07/14] mt6577: add ALSA audio driver (AFE DL1 + ABB analog +
+ speaker GPIO105)
+
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6577.dtsi b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+index efc4de956..4ef09f1c5 100644
+--- a/arch/arm/boot/dts/mediatek/mt6577.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6577.dtsi
+@@ -315,4 +315,15 @@ keypad: keyboard@c100e000 {
+ 		clock-names = "kpd";
+ 		status = "disabled";
+ 	};
++
++	audio: audio@c2071000 {
++		compatible = "mediatek,mt6577-audio";
++		reg = <0xc2071000 0x1000>,
++		      <0xd1140000 0x1000>,
++		      <0xc0006300 0x4>,
++		      <0xc20c0300 0x104>;
++		reg-names = "afe", "abb", "sc-clk", "mmsys2";
++		interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_LOW>;
++		status = "disabled";
++	};
+ };
+diff --git a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+index 07db31a2a..242cbff19 100644
+--- a/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
++++ b/arch/arm/boot/dts/mediatek/mt8317-lenovo-a1000f.dts
+@@ -4,6 +4,7 @@
+  */
+ 
+ /dts-v1/;
++#include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
+ #include "mt6577.dtsi"
+ 
+@@ -185,3 +186,8 @@ mt6329_vgp: vgp {
+ 		};
+ 	};
+ };
++
++&audio {
++	status = "okay";
++	speaker-enable-gpios = <&pio 105 GPIO_ACTIVE_HIGH>;
++};
+diff --git a/sound/arm/Kconfig b/sound/arm/Kconfig
+index dea2c661b..6ffdeb498 100644
+--- a/sound/arm/Kconfig
++++ b/sound/arm/Kconfig
+@@ -28,6 +28,14 @@ config SND_PXA2XX_AC97
+ 	  Say Y or M if you want to support any AC97 codec attached to
+ 	  the PXA2xx AC97 interface.
+ 
++config SND_MT6577
++	tristate "MediaTek MT6577 AFE + Analog Audio support"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select SND_PCM
++	help
++	  Say Y or M to support playback on the MediaTek MT6577 / MT8317
++	  Audio Front End (AFE) and integrated ABB_MDSYS analog codec.
++
+ endif	# SND_ARM
+ 
+ config SND_PXA2XX_LIB
+diff --git a/sound/arm/Makefile b/sound/arm/Makefile
+index 899edb4bb..11b651ca6 100644
+--- a/sound/arm/Makefile
++++ b/sound/arm/Makefile
+@@ -12,3 +12,5 @@ snd-pxa2xx-lib-$(CONFIG_SND_PXA2XX_LIB_AC97)	+= pxa2xx-ac97-lib.o
+ 
+ obj-$(CONFIG_SND_PXA2XX_AC97)	+= snd-pxa2xx-ac97.o
+ snd-pxa2xx-ac97-y		:= pxa2xx-ac97.o
++
++obj-$(CONFIG_SND_MT6577)	+= mt6577-audio.o
+diff --git a/sound/arm/mt6577-audio.c b/sound/arm/mt6577-audio.c
+new file mode 100644
+index 000000000..f65b6c0d7
+--- /dev/null
++++ b/sound/arm/mt6577-audio.c
+@@ -0,0 +1,728 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ALSA PCM and mixer driver for MediaTek MT6577 / MT8317 AFE + ABB_MDSYS
++ * integrated analog audio codec (with optional external speaker amp GPIO).
++ */
++
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++#include <sound/control.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++
++/* AudioSys AFE registers (base 0xC2071000) */
++#define AUDIO_TOP_CON0		0x0000
++#define AFE_DAC_CON0		0x0010
++#define AFE_DAC_CON1		0x0014
++#define AFE_CONN0		0x0020
++#define AFE_CONN1		0x0024
++#define AFE_CONN2		0x0028
++#define AFE_CONN3		0x002c
++#define AFE_CONN4		0x0030
++#define AFE_DL1_BASE		0x0040
++#define AFE_DL1_CUR		0x0044
++#define AFE_DL1_END		0x0048
++#define AFE_DL_SRC1_1		0x0100
++#define AFE_DL_SRC2_1		0x0108
++#define AFE_DL_SRC2_2		0x010c
++#define AFE_DL_SDM_CON0		0x0110
++#define AFE_SDM_GAIN_STAGE	0x0168
++#define AFE_PRD0		0x0260
++#define AFE_PRD1		0x0264
++#define AFE_IRQ_CON		0x03a0
++#define AFE_IR_STATUS		0x03a4
++#define AFE_IR_CLR		0x03a8
++#define AFE_IRQ_CNT1		0x03ac
++
++/* ABB_MDSYS analog audio registers (base 0xD1140000) */
++#define ABB_WR_PATH0		0x0100
++#define ABB_AUDIO_CON0		0x0300
++#define ABB_AUDIO_CON1		0x0304
++#define ABB_AUDIO_CON2		0x0308
++#define ABB_AUDIO_CON3		0x030c
++#define ABB_AUDIO_CON4		0x0310
++#define ABB_AUDIO_CON5		0x0314
++#define ABB_AUDIO_CON6		0x0318
++#define ABB_AUDIO_CON7		0x031c
++#define ABB_AUDIO_CON8		0x0320
++#define ABB_AUDIO_CON9		0x0324
++#define ABB_AUDIO_CON10		0x0328
++#define ABB_AUDIO_CON14		0x0338
++#define ABB_AUDIO_CON17		0x0344
++#define ABB_AUDIO_NCP0		0x0400
++#define ABB_AUDIO_NCP1		0x0404
++#define ABB_AUDIO_LDO0		0x0440
++#define ABB_AUDIO_LDO1		0x0444
++#define ABB_AUDIO_LDO2		0x0448
++#define ABB_AUDIO_GLB0		0x0480
++#define ABB_AUDIO_GLB1		0x0484
++#define ABB_AUDIO_REG1		0x04c4
++
++/* SC_CLK_CON (0xC0006300) */
++#define SC_CLK_CON_CLKREQ2MD	BIT(25)
++
++/* MMSYS2 (base 0xC20C0300) */
++#define MMSYS2_CG_CON		0x0000
++#define MMSYS2_CG_CLR		0x0008
++#define MMSYS2_MM2AXI_CON0	0x0100
++#define MMSYS2_SMI_LARB3_FULL	BIT(0)
++#define MMSYS2_AUD_F26M_BIT	BIT(15)
++#define MMSYS2_SMI_LARB3_HALF	BIT(17)
++#define MMSYS2_AUD_CORE_BIT	BIT(18)
++#define MMSYS2_WAY_EN_AUD	BIT(3)
++
++#define MT6577_VOL_MAX		44
++#define MT6577_VOL_DEFAULT	36
++
++static const unsigned int mt6577_rates[] = {
++	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
++};
++
++static const u32 mt6577_sr_modes[] = {
++	0, 1, 2, 4, 5, 6, 8, 9, 10,
++};
++
++static const struct snd_pcm_hw_constraint_list mt6577_rate_constraints = {
++	.count = ARRAY_SIZE(mt6577_rates),
++	.list = mt6577_rates,
++};
++
++static const struct snd_pcm_hardware mt6577_pcm_hw = {
++	.info = SNDRV_PCM_INFO_MMAP |
++		SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_INTERLEAVED |
++		SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_8000_48000,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 2,
++	.channels_max = 2,
++	.buffer_bytes_max = 64 * 1024,
++	.period_bytes_min = 1024,
++	.period_bytes_max = 32 * 1024,
++	.periods_min = 2,
++	.periods_max = 16,
++};
++
++struct mt6577_audio {
++	struct device *dev;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	struct snd_pcm_substream *substream;
++	void __iomem *afe;
++	void __iomem *abb;
++	void __iomem *sc_clk;
++	void __iomem *mmsys2;
++	struct gpio_desc *spk_en_gpio;
++	struct mutex ctl_lock;
++	spinlock_t irq_lock;
++	int clk_ref;
++	bool analog_on;
++	bool running;
++	bool speaker_en;
++	int vol_l;
++	int vol_r;
++	u32 sr_idx;
++	u32 sr_mode;
++};
++
++static inline void afe_set(struct mt6577_audio *priv, u32 ofs, u32 val, u32 mask)
++{
++	u32 tmp = readl(priv->afe + ofs);
++
++	tmp = (tmp & ~mask) | (val & mask);
++	writel(tmp, priv->afe + ofs);
++}
++
++static inline void ana_set(struct mt6577_audio *priv, u32 ofs, u32 val, u32 mask)
++{
++	u32 tmp = readl(priv->abb + ofs);
++
++	tmp = (tmp & ~mask) | (val & mask);
++	writel(tmp, priv->abb + ofs);
++}
++
++static int mt6577_rate_to_idx(unsigned int rate)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(mt6577_rates); i++) {
++		if (mt6577_rates[i] == rate)
++			return i;
++	}
++	return 7; /* default 44100 Hz */
++}
++
++static void mt6577_audio_clk_on(struct mt6577_audio *priv)
++{
++	if (priv->clk_ref == 0) {
++		writel(MMSYS2_SMI_LARB3_FULL | MMSYS2_SMI_LARB3_HALF |
++		       MMSYS2_AUD_CORE_BIT | MMSYS2_AUD_F26M_BIT,
++		       priv->mmsys2 + MMSYS2_CG_CLR);
++		writel(readl(priv->mmsys2 + MMSYS2_MM2AXI_CON0) |
++		       MMSYS2_WAY_EN_AUD,
++		       priv->mmsys2 + MMSYS2_MM2AXI_CON0);
++		(void)readl(priv->mmsys2 + MMSYS2_CG_CON);
++
++		afe_set(priv, AUDIO_TOP_CON0, 0x0, 0x0001000f);
++
++		writel(readl(priv->sc_clk) | SC_CLK_CON_CLKREQ2MD,
++		       priv->sc_clk);
++		(void)readl(priv->sc_clk);
++	}
++	priv->clk_ref++;
++}
++
++static void mt6577_audio_clk_off(struct mt6577_audio *priv)
++{
++	if (priv->clk_ref <= 0)
++		return;
++
++	priv->clk_ref--;
++	if (priv->clk_ref == 0) {
++		writel(readl(priv->sc_clk) & ~SC_CLK_CON_CLKREQ2MD,
++		       priv->sc_clk);
++		(void)readl(priv->sc_clk);
++
++		afe_set(priv, AUDIO_TOP_CON0, 0x00010004, 0x00010004);
++	}
++}
++
++static void mt6577_apply_volume(struct mt6577_audio *priv)
++{
++	u32 att_l = MT6577_VOL_MAX - priv->vol_l;
++	u32 att_r = MT6577_VOL_MAX - priv->vol_r;
++
++	ana_set(priv, ABB_AUDIO_CON1, att_l & 0x3f, 0x003f);
++	ana_set(priv, ABB_AUDIO_CON2, att_r & 0x3f, 0x003f);
++}
++
++static void mt6577_analog_on(struct mt6577_audio *priv)
++{
++	if (priv->analog_on)
++		return;
++
++	mt6577_audio_clk_on(priv);
++
++	/* 1. Mute PGAs before power-up */
++	ana_set(priv, ABB_AUDIO_CON1, 0x2c2c, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON2, 0x002c, 0x00ff);
++
++	/* 2. Power on NCP, LDOs, global bias, and NVREG */
++	ana_set(priv, ABB_AUDIO_NCP0, 0x102b, 0xffff);
++	ana_set(priv, ABB_AUDIO_NCP1, 0x0000, 0x0e00);
++	ana_set(priv, ABB_AUDIO_LDO0, 0x1030, 0x1fff);
++	ana_set(priv, ABB_AUDIO_LDO1, 0x3010, 0xffff);
++	ana_set(priv, ABB_AUDIO_LDO2, 0x0011, 0x0011);
++	ana_set(priv, ABB_AUDIO_GLB0, 0x3d30, 0xffff);
++	ana_set(priv, ABB_AUDIO_GLB1, 0x0000, 0xffff);
++	ana_set(priv, ABB_AUDIO_REG1, 0x0001, 0x0001);
++
++	/* 3. DAC, FIFO, depop, and output stage */
++	ana_set(priv, ABB_AUDIO_CON4, 0x1818, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON5, 0x0000, 0xfff0);
++	ana_set(priv, ABB_AUDIO_CON0, 0x0200, 0x0f00);
++	ana_set(priv, ABB_AUDIO_CON6, 0x0a33, 0x0fff);
++	ana_set(priv, ABB_AUDIO_CON7, 0x003f, 0x003f);
++	ana_set(priv, ABB_AUDIO_CON8, 0x0000, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON14, 0x00c0, 0x00c0);
++	ana_set(priv, ABB_AUDIO_CON10, 0x01a1, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON9, 0x0052, 0xfffe);
++	usleep_range(10, 50);
++	ana_set(priv, ABB_AUDIO_CON9, 0x0001, 0x0001);
++	ana_set(priv, ABB_AUDIO_CON3, 0x0040, 0x00f2);
++	ana_set(priv, ABB_AUDIO_CON17, 0x10c8, 0xffff);
++	usleep_range(50, 200);
++	ana_set(priv, ABB_AUDIO_CON3, 0x01f0, 0x01f0);
++	usleep_range(50, 200);
++	ana_set(priv, ABB_AUDIO_CON5, 0x0440, 0x0ff0);
++	ana_set(priv, ABB_AUDIO_CON17, 0x0008, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON3, 0x01b0, 0x01f0);
++
++	/* 4. Digital-to-analog write path */
++	ana_set(priv, ABB_WR_PATH0, 0x8020, 0x8020);
++
++	/* 5. Apply mixer volume and enable output stage */
++	mt6577_apply_volume(priv);
++	ana_set(priv, ABB_AUDIO_CON0, 0x0000, 0x0040);
++	ana_set(priv, ABB_AUDIO_CON0, 0x0003, 0x0003);
++
++	/* 6. Enable external stereo speaker amplifier */
++	if (priv->speaker_en && priv->spk_en_gpio) {
++		gpiod_set_value_cansleep(priv->spk_en_gpio, 1);
++		msleep(50);
++	}
++
++	priv->analog_on = true;
++}
++
++static void mt6577_analog_off(struct mt6577_audio *priv)
++{
++	if (!priv->analog_on)
++		return;
++
++	if (priv->spk_en_gpio)
++		gpiod_set_value_cansleep(priv->spk_en_gpio, 0);
++
++	ana_set(priv, ABB_AUDIO_CON1, 0x2c2c, 0xffff);
++	ana_set(priv, ABB_AUDIO_CON2, 0x002c, 0x00ff);
++	ana_set(priv, ABB_AUDIO_CON5, 0x0000, 0xfff0);
++	ana_set(priv, ABB_AUDIO_CON3, 0x0000, 0x01f0);
++	ana_set(priv, ABB_AUDIO_CON3, 0x0002, 0x0002);
++	usleep_range(50, 200);
++	ana_set(priv, ABB_AUDIO_REG1, 0x0000, 0x0001);
++	ana_set(priv, ABB_AUDIO_NCP1, 0x0800, 0x0e00);
++	ana_set(priv, ABB_AUDIO_NCP0, 0x002b, 0x1000);
++	ana_set(priv, ABB_AUDIO_LDO2, 0x0000, 0x0013);
++	ana_set(priv, ABB_AUDIO_CON9, 0x0008, 0x000b);
++	ana_set(priv, ABB_AUDIO_LDO1, 0x0000, 0x0010);
++	ana_set(priv, ABB_AUDIO_CON14, 0x0000, 0x00c0);
++	ana_set(priv, ABB_WR_PATH0, 0x0000, 0x8020);
++
++	priv->analog_on = false;
++	mt6577_audio_clk_off(priv);
++}
++
++static irqreturn_t mt6577_afe_irq(int irq, void *dev_id)
++{
++	struct mt6577_audio *priv = dev_id;
++	struct snd_pcm_substream *substream = NULL;
++	unsigned long flags;
++	u32 status;
++
++	status = readl(priv->afe + AFE_IR_STATUS);
++	writel((status & 0xf) ? (status & 0xf) : 0x1f, priv->afe + AFE_IR_CLR);
++
++	if (status & BIT(0)) {
++		spin_lock_irqsave(&priv->irq_lock, flags);
++		if (priv->running)
++			substream = priv->substream;
++		spin_unlock_irqrestore(&priv->irq_lock, flags);
++
++		if (substream)
++			snd_pcm_period_elapsed(substream);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int mt6577_pcm_open(struct snd_pcm_substream *substream)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	runtime->hw = mt6577_pcm_hw;
++
++	ret = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
++					 &mt6577_rate_constraints);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_pcm_hw_constraint_step(runtime, 0,
++					 SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 32);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_pcm_hw_constraint_step(runtime, 0,
++					 SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 32);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&priv->ctl_lock);
++	priv->substream = substream;
++	mutex_unlock(&priv->ctl_lock);
++
++	return 0;
++}
++
++static int mt6577_pcm_close(struct snd_pcm_substream *substream)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++	unsigned long flags;
++
++	mutex_lock(&priv->ctl_lock);
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	priv->running = false;
++	priv->substream = NULL;
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++
++	mt6577_analog_off(priv);
++	mutex_unlock(&priv->ctl_lock);
++
++	return 0;
++}
++
++static int mt6577_pcm_hw_free(struct snd_pcm_substream *substream)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++
++	mutex_lock(&priv->ctl_lock);
++	mt6577_analog_off(priv);
++	mutex_unlock(&priv->ctl_lock);
++
++	return 0;
++}
++
++static int mt6577_pcm_prepare(struct snd_pcm_substream *substream)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	u32 buf_bytes = snd_pcm_lib_buffer_bytes(substream);
++	int idx;
++
++	idx = mt6577_rate_to_idx(runtime->rate);
++
++	mutex_lock(&priv->ctl_lock);
++	priv->sr_idx = idx;
++	priv->sr_mode = mt6577_sr_modes[idx];
++
++	mt6577_analog_on(priv);
++
++	/* Configure DL1 DMA ring buffer */
++	writel(runtime->dma_addr, priv->afe + AFE_DL1_BASE);
++	writel(runtime->dma_addr + buf_bytes - 1, priv->afe + AFE_DL1_END);
++
++	/* Route DL1 L/R (I05/I06) -> DAC (O03/O04) and enable DL SRC1/SDM */
++	afe_set(priv, AFE_CONN1, BIT(27), BIT(27));
++	afe_set(priv, AFE_CONN2, BIT(17), BIT(17));
++	afe_set(priv, AFE_DL_SRC1_1, BIT(0), BIT(0));
++	writel(0x08800000, priv->afe + AFE_DL_SDM_CON0);
++	writel(0x0000001e, priv->afe + AFE_SDM_GAIN_STAGE);
++	writel(0xffffffff, priv->afe + AFE_DL_SRC2_2);
++
++	/* Set sample rate mode (bits 3:0), DL1 master mode (bit 19 = 1), stereo (bit 20 = 0) */
++	afe_set(priv, AFE_DAC_CON1, priv->sr_mode | BIT(19), 0x0018000f);
++
++	/* Program IRQ1 period counter in frames and clear pending status */
++	writel(runtime->period_size, priv->afe + AFE_IRQ_CNT1);
++	writel(0x1f, priv->afe + AFE_IR_CLR);
++
++	mutex_unlock(&priv->ctl_lock);
++	return 0;
++}
++
++static int mt6577_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++		dma_wmb();
++		priv->running = true;
++		afe_set(priv, AFE_DAC_CON0, BIT(1), BIT(1));
++		afe_set(priv, AFE_DAC_CON0, BIT(0), BIT(0));
++		udelay(200);
++		afe_set(priv, AFE_DL_SRC2_1,
++			(priv->sr_idx << 28) | 0x03000602, 0xf300063a);
++		afe_set(priv, AFE_DL_SRC2_1, BIT(0), BIT(0));
++		afe_set(priv, AFE_IRQ_CON,
++			(priv->sr_mode << 4) | BIT(0), 0x000000f1);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		priv->running = false;
++		afe_set(priv, AFE_IRQ_CON, 0, BIT(0));
++		writel(0x1f, priv->afe + AFE_IR_CLR);
++		afe_set(priv, AFE_DL_SRC2_1, 0, BIT(0));
++		udelay(200);
++		afe_set(priv, AFE_DAC_CON0, 0, BIT(1) | BIT(0));
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++
++	return ret;
++}
++
++static snd_pcm_uframes_t mt6577_pcm_pointer(struct snd_pcm_substream *substream)
++{
++	struct mt6577_audio *priv = snd_pcm_substream_chip(substream);
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	u32 buf_bytes = snd_pcm_lib_buffer_bytes(substream);
++	u32 cur;
++
++	cur = readl(priv->afe + AFE_DL1_CUR);
++	if (cur < runtime->dma_addr || cur >= runtime->dma_addr + buf_bytes)
++		return 0;
++
++	return bytes_to_frames(runtime, cur - runtime->dma_addr);
++}
++
++static const struct snd_pcm_ops mt6577_pcm_ops = {
++	.open = mt6577_pcm_open,
++	.close = mt6577_pcm_close,
++	.hw_free = mt6577_pcm_hw_free,
++	.prepare = mt6577_pcm_prepare,
++	.trigger = mt6577_pcm_trigger,
++	.pointer = mt6577_pcm_pointer,
++};
++
++static int mt6577_vol_info(struct snd_kcontrol *kcontrol,
++			   struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 2;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = MT6577_VOL_MAX;
++	return 0;
++}
++
++static int mt6577_vol_get(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	struct mt6577_audio *priv = snd_kcontrol_chip(kcontrol);
++
++	mutex_lock(&priv->ctl_lock);
++	ucontrol->value.integer.value[0] = priv->vol_l;
++	ucontrol->value.integer.value[1] = priv->vol_r;
++	mutex_unlock(&priv->ctl_lock);
++	return 0;
++}
++
++static int mt6577_vol_put(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	struct mt6577_audio *priv = snd_kcontrol_chip(kcontrol);
++	int vl = clamp_t(long, ucontrol->value.integer.value[0],
++			 0, MT6577_VOL_MAX);
++	int vr = clamp_t(long, ucontrol->value.integer.value[1],
++			 0, MT6577_VOL_MAX);
++	int changed = 0;
++
++	mutex_lock(&priv->ctl_lock);
++	if (priv->vol_l != vl || priv->vol_r != vr) {
++		priv->vol_l = vl;
++		priv->vol_r = vr;
++		if (priv->analog_on)
++			mt6577_apply_volume(priv);
++		changed = 1;
++	}
++	mutex_unlock(&priv->ctl_lock);
++	return changed;
++}
++
++static int mt6577_spk_info(struct snd_kcontrol *kcontrol,
++			   struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = 1;
++	return 0;
++}
++
++static int mt6577_spk_get(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	struct mt6577_audio *priv = snd_kcontrol_chip(kcontrol);
++
++	mutex_lock(&priv->ctl_lock);
++	ucontrol->value.integer.value[0] = priv->speaker_en ? 1 : 0;
++	mutex_unlock(&priv->ctl_lock);
++	return 0;
++}
++
++static int mt6577_spk_put(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	struct mt6577_audio *priv = snd_kcontrol_chip(kcontrol);
++	bool en = !!ucontrol->value.integer.value[0];
++	int changed = 0;
++
++	mutex_lock(&priv->ctl_lock);
++	if (priv->speaker_en != en) {
++		priv->speaker_en = en;
++		if (priv->analog_on && priv->spk_en_gpio)
++			gpiod_set_value_cansleep(priv->spk_en_gpio, en ? 1 : 0);
++		changed = 1;
++	}
++	mutex_unlock(&priv->ctl_lock);
++	return changed;
++}
++
++static const struct snd_kcontrol_new mt6577_controls[] = {
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Master Playback Volume",
++		.info = mt6577_vol_info,
++		.get = mt6577_vol_get,
++		.put = mt6577_vol_put,
++	},
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Speaker Playback Switch",
++		.info = mt6577_spk_info,
++		.get = mt6577_spk_get,
++		.put = mt6577_spk_put,
++	},
++};
++
++static int mt6577_audio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6577_audio *priv;
++	struct snd_card *card;
++	struct snd_pcm *pcm;
++	int irq, i, ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	mutex_init(&priv->ctl_lock);
++	spin_lock_init(&priv->irq_lock);
++	priv->vol_l = MT6577_VOL_DEFAULT;
++	priv->vol_r = MT6577_VOL_DEFAULT;
++	priv->speaker_en = true;
++
++	priv->afe = devm_platform_ioremap_resource_byname(pdev, "afe");
++	if (IS_ERR(priv->afe))
++		return PTR_ERR(priv->afe);
++
++	priv->abb = devm_platform_ioremap_resource_byname(pdev, "abb");
++	if (IS_ERR(priv->abb))
++		return PTR_ERR(priv->abb);
++
++	priv->sc_clk = devm_platform_ioremap_resource_byname(pdev, "sc-clk");
++	if (IS_ERR(priv->sc_clk))
++		return PTR_ERR(priv->sc_clk);
++
++	priv->mmsys2 = devm_platform_ioremap_resource_byname(pdev, "mmsys2");
++	if (IS_ERR(priv->mmsys2))
++		return PTR_ERR(priv->mmsys2);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	priv->spk_en_gpio = devm_gpiod_get_optional(dev, "speaker-enable",
++						    GPIOD_OUT_LOW);
++	if (IS_ERR(priv->spk_en_gpio))
++		return dev_err_probe(dev, PTR_ERR(priv->spk_en_gpio),
++				     "failed to get speaker-enable GPIO\n");
++
++	/* Reset AudioSys AFE hardware to a clean idle state */
++	mt6577_audio_clk_on(priv);
++	afe_set(priv, AUDIO_TOP_CON0, 0x0060, 0x0060);
++	writel(0x08800000, priv->afe + AFE_DL_SDM_CON0);
++	writel(0x0000001e, priv->afe + AFE_SDM_GAIN_STAGE);
++	writel(0x0, priv->afe + AFE_DAC_CON0);
++	writel(0x0, priv->afe + AFE_DAC_CON1);
++	writel(0x0, priv->afe + AFE_CONN0);
++	writel(0x0, priv->afe + AFE_CONN1);
++	writel(0x0, priv->afe + AFE_CONN2);
++	writel(0x0, priv->afe + AFE_CONN3);
++	writel(0x80000000, priv->afe + AFE_CONN4);
++	writel(0x0, priv->afe + AFE_DL1_BASE);
++	writel(0x0, priv->afe + AFE_DL1_CUR);
++	writel(0x0, priv->afe + AFE_DL1_END);
++	writel((3U << 24) | (3U << 9), priv->afe + AFE_DL_SRC2_1);
++	writel(0xffffffff, priv->afe + AFE_DL_SRC2_2);
++	writel(0x80000fe0, priv->afe + AFE_PRD0);
++	writel(0x80000fe0, priv->afe + AFE_PRD1);
++	writel(0x0, priv->afe + AFE_IRQ_CON);
++	writel(0x1f, priv->afe + AFE_IR_CLR);
++	mt6577_audio_clk_off(priv);
++
++	ret = devm_request_irq(dev, irq, mt6577_afe_irq, 0, "mt6577-afe", priv);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request AFE irq %d\n",
++				     irq);
++
++	ret = snd_card_new(dev, -1, "mt6577audio", THIS_MODULE, 0, &card);
++	if (ret < 0)
++		return ret;
++
++	priv->card = card;
++	strscpy(card->driver, "mt6577-audio", sizeof(card->driver));
++	strscpy(card->shortname, "MT6577 Audio", sizeof(card->shortname));
++	strscpy(card->longname, "MediaTek MT6577 AFE + Analog Audio",
++		sizeof(card->longname));
++
++	ret = snd_pcm_new(card, "MT6577 DL1", 0, 1, 0, &pcm);
++	if (ret < 0)
++		goto err_card;
++
++	priv->pcm = pcm;
++	pcm->private_data = priv;
++	strscpy(pcm->name, "MT6577 DL1", sizeof(pcm->name));
++	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &mt6577_pcm_ops);
++
++	ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, dev,
++					     64 * 1024, 128 * 1024);
++	if (ret < 0)
++		goto err_card;
++
++	for (i = 0; i < ARRAY_SIZE(mt6577_controls); i++) {
++		ret = snd_ctl_add(card, snd_ctl_new1(&mt6577_controls[i], priv));
++		if (ret < 0)
++			goto err_card;
++	}
++
++	ret = snd_card_register(card);
++	if (ret < 0)
++		goto err_card;
++
++	platform_set_drvdata(pdev, priv);
++	dev_info(dev, "MT6577 ALSA audio registered (irq %d, spk-gpio %s)\n",
++		 irq, priv->spk_en_gpio ? "present" : "none");
++	return 0;
++
++err_card:
++	snd_card_free(card);
++	return ret;
++}
++
++static void mt6577_audio_remove(struct platform_device *pdev)
++{
++	struct mt6577_audio *priv = platform_get_drvdata(pdev);
++
++	if (priv->card)
++		snd_card_free(priv->card);
++
++	mutex_lock(&priv->ctl_lock);
++	mt6577_analog_off(priv);
++	mutex_unlock(&priv->ctl_lock);
++}
++
++static const struct of_device_id mt6577_audio_of_match[] = {
++	{ .compatible = "mediatek,mt6577-audio" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6577_audio_of_match);
++
++static struct platform_driver mt6577_audio_driver = {
++	.probe = mt6577_audio_probe,
++	.remove = mt6577_audio_remove,
++	.driver = {
++		.name = "mt6577-audio",
++		.of_match_table = mt6577_audio_of_match,
++	},
++};
++module_platform_driver(mt6577_audio_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6577 AFE + Analog Audio ALSA driver");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+
